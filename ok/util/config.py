@@ -1,7 +1,5 @@
 ## Config.py
-import os
-
-from ok.util.file import get_relative_path, get_user_data_path, read_json_file, write_json_file
+from ok.util.file import get_relative_path, read_json_file, write_json_file
 from ok.util.logger import Logger
 
 logger = Logger.get_logger("Config")
@@ -22,8 +20,7 @@ class ConfigOption:
 
 
 class Config(dict):
-    # 便携进程在导入时就进入稳定根，提前创建的配置对象也不能落回 working。
-    config_folder = get_user_data_path('configs') if os.environ.get('NONO_USER_DATA_ROOT') else 'configs'
+    config_folder = 'configs'
 
     def __init__(self, name, default, folder=None, validator=None):
         """
@@ -40,8 +37,8 @@ class Config(dict):
             folder = self.config_folder
         self.config_file = get_relative_path(folder, f"{name}.json")
 
-        # 坏配置必须交给用户恢复；不能把读取失败当作首次安装而覆写默认值。
-        config = read_json_file(self.config_file, strict=True)
+        # Read the config file, if it exists, otherwise use default
+        config = read_json_file(self.config_file)
         if config is None:
             self.reset_to_default()
         else:
@@ -49,7 +46,7 @@ class Config(dict):
             modified = self.verify_config(config, default)
             if modified:
                 self.save_file()
-        logger.debug(f'配置已加载，字段数：{len(self)}')
+        logger.debug(f'init self.config = {self}')
 
     def save_file(self):
         """
@@ -57,9 +54,8 @@ class Config(dict):
         """
         try:
             write_json_file(self.config_file, self)
-        except Exception:
-            logger.error('配置保存失败（CONFIG_WRITE_FAILED）')
-            raise
+        except Exception as e:
+            logger.error(f'save_file error: {e}')
 
     def get_default(self, key):
         return self.default.get(key)
@@ -71,7 +67,7 @@ class Config(dict):
         super().clear()
         self.update(self.default)
         self.save_file()
-        logger.debug(f'配置已重置，字段数：{len(self)}')
+        logger.debug(f'reset_to_default self.config = {self}')
 
     def pop(self, key, default=None):
         """
@@ -101,16 +97,18 @@ class Config(dict):
         self.save_file()
 
     def __setitem__(self, key, value):
-        if (key not in self or value != self.get(key)) and self.validate(key, value):
+        if value != self.get(key) and self.validate(key, value):
+            old_value = self.get(key)
             super().__setitem__(key, value)
-            self.save_file()
+            if old_value != value:
+                self.save_file()
 
     def __getitem__(self, key):
         try:
             return super().__getitem__(key)
-        except KeyError:
-            logger.error('配置字段不存在（CONFIG_KEY_MISSING）')
-            raise
+        except KeyError as e:
+            logger.error(f'KeyError: {key} not found in config: {self}')
+            raise e
 
     def has_user_config(self):
         return not all(key.startswith('_') for key in self)
@@ -138,9 +136,8 @@ class Config(dict):
         :param default_config: The default configuration.
         :return: True if the config was modified, False otherwise.
         """
-        # 新版本只补缺省项；账号、插件及历史扩展字段不由已知默认键决定去留。
-        modified = False
-        verified = dict(current)
+        modified = any(key not in default_config for key in current)
+        verified = {}
 
         for key in default_config:
             if key not in current or not isinstance(current[key], type(default_config[key])):
@@ -157,7 +154,9 @@ class Config(dict):
                 value = current[key]
             verified[key] = value
 
-        # 初始化直接更新内存，避免逐字段触发持久化；有效配置加载时无需写盘。
+        # Avoid __setitem__ while hydrating the object. __setitem__ persists
+        # changes, which previously rewrote the complete JSON file once per
+        # key whenever an existing config was loaded.
         dict.clear(self)
         dict.update(self, verified)
 

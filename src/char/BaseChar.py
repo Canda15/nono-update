@@ -9,6 +9,7 @@ from ok import Config, Logger  # noqa
 from src import text_white_color  # noqa
 
 SKILL_TIME_OUT = 15
+RESONANCE_STILL_READY_TIME_OUT = 2  # stop pressing E once it has stayed ready this long after the first press
 
 
 class CharType(StrEnum):
@@ -225,13 +226,7 @@ class BaseChar:
         intact so timing/logging behavior remains consistent.
         """
         self.last_perform = time.time()
-        previous_rotation = getattr(self.task, '_active_char_rotation', None)
-        self.task._active_char_rotation = self
-        try:
-            self.do_perform()
-        finally:
-            # 新帧恢复可据此退出旧轮转；无论输入、取消或业务异常，都不能留下活动轮转标记。
-            self.task._active_char_rotation = previous_rotation
+        self.do_perform()
         self.logger.debug(f'set current char false {self.index}')
 
     def wait_down(self, click=True):
@@ -333,7 +328,7 @@ class BaseChar:
         if switched_with_full_con:
             if self.buff_time > 0:
                 self.last_buff_time = self.last_switch_time
-            self.logger.info('switch_out at full con set current_con to 0')
+            self.logger.info(f'switch_out at full con set current_con to 0')
             self.current_con = 0
 
     def __repr__(self):
@@ -391,7 +386,7 @@ class BaseChar:
             tuple: (是否成功点击 (bool), 技能持续时间 (float), 是否检测到动画 (bool))。
         """
         clicked = False
-        self.logger.debug('click_resonance start')
+        self.logger.debug(f'click_resonance start')
         last_click = 0
         last_op = 'click'
         resonance_click_time = 0
@@ -420,7 +415,7 @@ class BaseChar:
                     the_time_out = SKILL_TIME_OUT
                     if now - resonance_click_time > 6:
                         self.task.in_liberation = False
-                        self.logger.error('resonance animation too long, breaking')
+                        self.logger.error(f'resonance animation too long, breaking')
                     if (click_f and now - animation_start >= animation_min_duration
                             and now - last_f_click >= 0.1):
                         self.task.send_key('f')
@@ -430,16 +425,24 @@ class BaseChar:
                     continue
                 elif self.task.in_liberation:
                     self.task.in_liberation = False
-                    self.logger.debug('click_resonance animated break')
+                    self.logger.debug(f'click_resonance animated break')
                     break
 
             self.check_combat()
             now = time.time()
             if not self.resonance_available() and (
                     not has_animation or now - start > animation_min_duration):
-                self.logger.debug('click_resonance not available break')
+                self.logger.debug(f'click_resonance not available break')
                 break
-            self.logger.debug('click_resonance resonance_available click')
+            if (time_out == 0 and not has_animation and resonance_click_time != 0
+                    and now - resonance_click_time > RESONANCE_STILL_READY_TIME_OUT):
+                # The icon still reads as ready after pressing (a skill with charges, a
+                # follow-up form, or a press the game ignored). Waiting out
+                # SKILL_TIME_OUT here kept characters on field for 15s+.
+                self.logger.info(f'click_resonance still available '
+                                 f'{now - resonance_click_time:.1f}s after first press, stop')
+                break
+            self.logger.debug(f'click_resonance resonance_available click')
 
             if now - last_click > 0.1:
                 if send_click and last_op == 'resonance':
@@ -540,7 +543,7 @@ class BaseChar:
             self.logger.debug('click echo')
             return True
         if self.task.is_open_world_auto_combat() and self.ring_index == Elements.FIRE:
-            self.logger.debug('open world do not use motorcycle echo')
+            self.logger.debug(f'open world do not use motorcycle echo')
             return False
         self.logger.debug(f'click_echo start duration: {duration}')
         if self.has_cd('echo'):
@@ -616,13 +619,13 @@ class BaseChar:
         if con_less_than > 0:
             if self.get_current_con() > con_less_than:
                 return False
-        self.logger.debug('click_liberation start')
+        self.logger.debug(f'click_liberation start')
         start = time.time()
         last_click = 0
         clicked = False
         if not self.task.in_liberation:
             while self.liberation_available():  # clicked and still in team wait for animation
-                self.logger.debug('click_liberation liberation_available click')
+                self.logger.debug(f'click_liberation liberation_available click')
                 if send_click:
                     self.click(interval=0.1)
                 now = time.time()
@@ -639,10 +642,10 @@ class BaseChar:
                 if self.task.wait_until(lambda: not self.task.in_team()[0], time_out=0.4,
                                         post_action=self.click_with_interval if send_click else None):
                     self.task.in_liberation = True
-                    self.logger.debug('not in_team successfully casted liberation')
+                    self.logger.debug(f'not in_team successfully casted liberation')
                 else:
                     self.task.in_liberation = False
-                    self.logger.error('clicked liberation but no effect')
+                    self.logger.error(f'clicked liberation but no effect')
                     return False
             else:
                 start = time.time()
@@ -650,7 +653,7 @@ class BaseChar:
                     self.send_liberation_key(after_sleep=0.05)
                     if self.task.wait_until(lambda: not self.task.in_team()[0], time_out=0.1):
                         self.task.in_liberation = True
-                        self.logger.debug('not in_team successfully casted liberation')
+                        self.logger.debug(f'not in_team successfully casted liberation')
                 if not self.task.in_liberation:
                     return False
         start = time.time()
@@ -985,19 +988,23 @@ class BaseChar:
         return False
 
     def switch_other_char(self, allow_auto_combat=False):
-        previous = getattr(self.task, '_active_char_rotation', None)
-        self.task._active_char_rotation = self
-        try:
-            return self._switch_other_char(allow_auto_combat)
-        finally:
-            self.task._active_char_rotation = previous
-
-    def _switch_other_char(self, allow_auto_combat):
-        target_index = (self.index + 1) % len(self.task.chars)
+        char_count = len(self.task.chars)
+        target_index = None
         for char in self.task.chars:
-            if char and char.is_healer and char.index != self.index:
+            if (char and char.is_healer and char.index != self.index
+                    and char.get_switch_priority(current_char=self, has_intro=False)
+                    > SwitchPriority.NO):
                 target_index = char.index
                 break
+        if target_index is None:
+            for offset in range(1, char_count):
+                char = self.task.chars[(self.index + offset) % char_count]
+                if (char and char.get_switch_priority(current_char=self, has_intro=False)
+                        > SwitchPriority.NO):
+                    target_index = char.index
+                    break
+        if target_index is None:
+            target_index = (self.index + 1) % char_count
         next_char = str(target_index + 1)
 
         from src.task.AutoCombatTask import AutoCombatTask

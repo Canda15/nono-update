@@ -56,8 +56,8 @@ SECTION_DEVELOP = "develop"
 
 def game_starting_or_started(auto_start_enabled=False, start_task_requested=False, start_controller=None,
                              executor=None):
-    """仅显式任务请求或正在运行的助手阻止启动更新检查，旧自动开游戏选项已停用。"""
-    if start_task_requested:
+    """Whether startup launched, is launching, or will launch the game and its tasks."""
+    if auto_start_enabled or start_task_requested:
         return True
     if start_controller is not None and getattr(start_controller, 'starting', False):
         return True
@@ -230,6 +230,13 @@ class MainWindow(KitWindow):
             self.notification_tab = notification_tab
             self.add_page(notification_tab, "bell", self.app.tr(NOTIFICATION_OPTION_NAME), SECTION_GAME)
 
+        # Optional: run the Windows game in a child session (apps opt in with 'child_session').
+        self.child_session_tab = None
+        if config.get('child_session') and config.get('windows'):
+            from ok.ui.qt.child_session.child_session_tab import ChildSessionTab
+            self.child_session_tab = ChildSessionTab(config, og.device_manager)
+            self.add_page(self.child_session_tab, "monitor", self.tr('Child Session'), SECTION_RUN)
+
         def settings_page():
             from ok.ui.qt.settings.settings_page import SettingsPage
             return SettingsPage()
@@ -331,6 +338,7 @@ class MainWindow(KitWindow):
         ok_instance = getattr(og, 'ok', None)
         args = getattr(ok_instance, 'args', None) or {}
         return game_starting_or_started(
+            auto_start_enabled=bool(self.basic_global_config.get('Auto Start Game When App Starts')),
             start_task_requested=bool(args.get('task')),
             start_controller=getattr(getattr(og, 'app', None), 'start_controller', None),
             executor=self.executor or getattr(og, 'executor', None),
@@ -725,6 +733,8 @@ class MainWindow(KitWindow):
             self.switch_to(self.diagnosis_page)
         elif index == "about" and self.about_tab is not None:
             self.switch_to(self.about_tab)
+        elif index == "child_session" and self.child_session_tab is not None:
+            self.switch_to(self.child_session_tab)
 
     def startup_task_tab(self):
         """Return the Tasks page, falling back to imported plugin pages."""

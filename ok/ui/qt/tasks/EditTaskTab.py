@@ -594,7 +594,7 @@ class EditTaskTab(QWidget):
     def _run_reloaded_task(self):
         if self.task is not None:
             self._switch_to_task_tab()
-            og.app.start_controller.start(self.task, source='编辑任务运行')
+            og.app.start_controller.start(self.task)
 
     def _switch_to_task_tab(self):
         """Switch to the tab that contains the current task."""
@@ -950,11 +950,7 @@ class {class_name}({base_class}):
             alert_error(self.tr("No tasks to export."))
             return
 
-        try:
-            manifest = load_manifest()
-        except Exception as error:
-            alert_error(f"{self.tr('Export failed')}: {error}")
-            return
+        manifest = load_manifest()
         dialog = Dialog(self, self.tr('Export Script'), ok_text=self.tr('Export'), cancel_text=self.tr('Cancel'),
                         width=480)
         panel = dialog.panel
@@ -1013,11 +1009,7 @@ class {class_name}({base_class}):
             alert_error(self.tr('Please select at least one task to export.'))
             return
 
-        try:
-            success, message, output_path = export_script(selected, file_name, script_name, version)
-        except Exception as error:
-            alert_error(f"{self.tr('Export failed')}: {error}")
-            return
+        success, message, output_path = export_script(selected, file_name, script_name, version)
         if success:
             self._success(self.tr('Script exported successfully to Downloads folder.'))
             reveal_in_explorer(output_path)

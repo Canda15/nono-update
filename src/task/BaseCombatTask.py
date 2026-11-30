@@ -1,16 +1,12 @@
 import re
 import time
 import unicodedata
-from decimal import Decimal, ROUND_UP, ROUND_DOWN
-from contextlib import contextmanager
 
 import cv2
 import numpy as np
 
-from ok import Logger, Config, TaskDisabledException
-from ok import color_range_to_bound
+from ok import Logger
 from ok import safe_get
-from ok.device.interaction_methods.foreground_input import ForegroundInputError, ForegroundInputInterrupted
 from src import text_white_color
 from src.char import BaseChar
 from src.char.BaseChar import SwitchPriority, dot_color  # noqa
@@ -20,8 +16,6 @@ from src.task.BaseWWTask import isolate_white_text_to_black, binarize_for_matchi
 
 logger = Logger.get_logger(__name__)
 cd_regex = re.compile(r'\d{1,2}\.\d')
-abyss_character_info_text = re.compile(
-    r'^\s*(?:战斗特色|戰鬥特色|Combat\s+(?:Features|Characteristics|Style))\s*$', re.I)
 
 
 class NotInCombatException(Exception):
@@ -56,17 +50,7 @@ class BaseCombatTask(CombatCheck):
     """基础战斗任务类，封装了游戏"鸣潮"中角色自动化操作的通用逻辑。"""
     CD_OCR_REFERENCE_ASPECT_RATIO = 16 / 9
     hot_key_verified = False  # 热键是否已验证
-    con_full_size = None  # 不同角色协奏值充满时的大小记录
     freeze_durations = []  # 记录冻结/卡肉的持续时间
-    if con_full_size is None:
-        con_full_size = Config("_con_full_size", {
-            "0": 0,
-            "1": 0,
-            "2": 0,
-            "3": 0,
-            "4": 0,
-            "5": 0,
-        })
 
     def __init__(self, *args, **kwargs):
         """初始化战斗任务。
@@ -95,27 +79,6 @@ class BaseCombatTask(CombatCheck):
         self.reset_to_false(reason)
         self.chars = [None, None, None]
         self.freeze_durations = []
-
-    def on_foreground_resume(self):
-        active_rotation = getattr(self, '_active_char_rotation', None)
-        abyss_active = getattr(self, '_abyss_combat_active', False)
-        super().on_foreground_resume()
-        self.reset_combat_state('前台恢复，重新识别战斗')
-        # 已开始的挑战仍由新帧倒计时验证，不能因清理旧轮转而丢失正在进行的挑战。
-        self._abyss_combat_active = abyss_active
-        self.in_sleep_check = False
-        if active_rotation is not None and not getattr(self, '_foreground_revive_recovery', False):
-            raise ForegroundInputInterrupted('前台已恢复，旧角色轮转需要重新识别')
-
-    @contextmanager
-    def _foreground_revive_context(self):
-        """死亡恢复结束必定退出旧战斗栈，期间只允许恢复可重入的离场／回血导航。"""
-        previous = getattr(self, '_foreground_revive_recovery', False)
-        self._foreground_revive_recovery = True
-        try:
-            yield
-        finally:
-            self._foreground_revive_recovery = previous
 
     def add_freeze_duration(self, start, duration=-1.0, freeze_time=0.1):
         """添加冻结持续时间。用于精确计算技能冷却等。
@@ -172,11 +135,11 @@ class BaseCombatTask(CombatCheck):
             if check_function():
                 if animation_start > 0:
                     self._in_liberation = False
-                    logger.debug('animation ended')
+                    logger.debug(f'animation ended')
                     return
                 else:
                     if time.time() - start > enter_animation_wait:
-                        logger.info('send_key_and_wait_animation failed to enter animation')
+                        logger.info(f'send_key_and_wait_animation failed to enter animation')
                         return
                     logger.debug(f'animation not started send key {key}')
                     self.send_key(key, after_sleep=0.1)
@@ -255,32 +218,24 @@ class BaseCombatTask(CombatCheck):
         if btn_dialog_close:
             self.click(btn_dialog_close, move_back=True)
             return True
-        if self.in_team_and_world():
-            return False
         self.send_key('esc', after_sleep=2)
         self.sleep(1)
         return False
 
     def revive_action(self):
         """角色死亡恢复：关闭弹窗 → 传最近传送点回血。"""
-        with self._foreground_revive_context():
-            while True:
-                try:
-                    self.close_revive_popup()
-                    if self.realm_entry_at_heal_point and self.in_realm():
-                        self.ensure_main(time_out=120)
-                        logger.info('revive_action: left realm at heal point, skip teleport')
-                        return True
-                    self.revive_at_tower_and_heal()
-                    logger.info('revive_action success')
-                    return True
-                except ForegroundInputInterrupted:
-                    self.wait_foreground_frame()
-                except (ForegroundInputError, TaskDisabledException):
-                    raise
-                except Exception as e:
-                    logger.error('revive_action failed', e)
-                    return False
+        try:
+            self.close_revive_popup()  # ① 关闭复活弹窗 (点按钮优先, esc 兜底)
+            if self.realm_entry_at_heal_point and self.in_realm():
+                self.ensure_main(time_out=120)  # 退本回到信标, 游戏自动回血
+                logger.info('revive_action: left realm at heal point, skip teleport')
+                return True
+            self.revive_at_tower_and_heal()
+            logger.info(f'revive_action success')
+            return True
+        except Exception as e:
+            logger.error(f'revive_action failed', e)
+            return False
 
     def get_revive_search_boss_name(self):
         revive_search_names = {
@@ -301,7 +256,13 @@ class BaseCombatTask(CombatCheck):
         # 退本后可能仍在加载黑屏, 给足超时等待真正回到大世界 (原 go_to_tower 用 80s)
         self.ensure_main(time_out=120)
         # ① F2 图鉴 → 全部怪物 → 搜索对应语言的无冠者
-        self.search_monsters(self.get_revive_search_boss_name())
+        gray_book = self.openF2Book("gray_book_all_monsters")
+        self.click_box(gray_book, after_sleep=1)
+        self.click(0.13, 0.14, after_sleep=0.5)  # 搜索图标
+        self.input_text(self.get_revive_search_boss_name())
+        self.sleep(0.3)
+        self.click(0.20, 0.14, after_sleep=0.3)  # 点搜索框确保焦点
+        self.send_key('enter', after_sleep=0.5)  # 回车确认搜索, 刷新结果列表
         self.click(0.13, 0.24, after_sleep=0.5)  # 选中第一条结果
         # ② 点"探测"打开地图并定位到目标 boss (只点一次, 避免地图打开后误触传送点)
         self.click(0.89, 0.92, after_sleep=1)
@@ -319,51 +280,39 @@ class BaseCombatTask(CombatCheck):
         """按 M 开图, 就近找传送点回血 (供 FarmEchoTask 在 boss 点使用)。"""
         self.ensure_main(time_out=10)
         self.log_info(self.tr('click m to open the map'))
-        start = self.business_time()
-        while self.in_team_and_world() and self.business_time() - start < 20:
-            try:
-                self.send_key('m', after_sleep=2)
-            except ForegroundInputInterrupted:
-                self._recover_foreground_input()
+        start = time.time()
+        while self.in_team_and_world() and time.time() - start < 20:
+            self.send_key('m', after_sleep=2)
         self._travel_to_nearest_waypoint()
 
     def _travel_to_nearest_waypoint(self):
-        """在已打开的地图界面上, 找最近传送点并传送, 等回到大世界。"""
-        phase = 'select'
-        recovering = False
-        while True:
-            try:
-                if recovering and self.in_team_and_world():
-                    if phase == 'wait':
-                        return
-                    # 尚未确认传送请求完成时，可重做免费导航，不能直接宣称已经回血。
-                    self.send_key('m', after_sleep=2)
-                    phase = 'select'
-                if phase == 'select':
-                    self.sleep(2)
-                    teleport = self.find_best_match_in_box(self.box_of_screen(.1, .1, .9, .9),
-                                                           ['map_way_point', 'map_way_point_big'], .6)
-                    if not teleport:
-                        raise RuntimeError(self.tr('Can not find a teleport to heal'))
-                    self.click(teleport, after_sleep=1)
-                    phase = 'travel'
-                if phase == 'travel':
-                    travel = self.wait_feature('gray_teleport', raise_if_not_found=True, time_out=3)
-                    if not travel:
-                        pop_up = self.find_feature('map_way_point', box='map_way_point_pop_up_box')
-                        if pop_up:
-                            self.click(pop_up, after_sleep=1)
-                            travel = self.wait_feature('gray_teleport', raise_if_not_found=True, time_out=3)
-                    if not travel:
-                        raise RuntimeError(self.tr('Can not find the travel button'))
-                    self.click_box(travel, relative_x=1.5)
-                    phase = 'wait'
-                self.wait_in_team_and_world(time_out=20)
-                self.sleep(2)
-                return
-            except ForegroundInputInterrupted:
-                self._recover_foreground_input()
-                recovering = True
+        """在已打开的地图界面上, 按距离从近到远尝试传送点, 等回到大世界。"""
+        self.sleep(2)
+        area = self.box_of_screen(0.1, 0.1, 0.9, 0.9)
+        teleports = []
+        for name in ('map_way_point', 'map_way_point_big'):
+            for box in self.find_feature(name, box=area, threshold=0.6):
+                if all(abs(box.x - other.x) > 30 or abs(box.y - other.y) > 30
+                       for other in teleports):
+                    teleports.append(box)
+        if not teleports:
+            raise RuntimeError(self.tr('Can not find a teleport to heal'))
+        center_x, center_y = self.width / 2, self.height / 2
+        teleports.sort(key=lambda box: (box.x + box.width / 2 - center_x) ** 2
+                       + (box.y + box.height / 2 - center_y) ** 2)
+        travel = None
+        for teleport in teleports:
+            self.click(teleport, after_sleep=1)
+            travel = self.wait_feature('gray_teleport', raise_if_not_found=False, time_out=3)
+            if travel:
+                break
+            # 传送点与其它图标重叠时, 游戏会先弹出图标选择列表, 点地图空白关闭后换下一个传送点
+            self.click(0.06, 0.5, after_sleep=1)
+        if not travel:
+            raise RuntimeError(self.tr('Can not find the travel button'))
+        self.click_box(travel, relative_x=1.5)
+        self.wait_in_team_and_world(time_out=120)
+        self.sleep(2)
 
     def raise_not_in_combat(self, message):
         """抛出未在战斗状态的异常。
@@ -468,213 +417,110 @@ class BaseCombatTask(CombatCheck):
         self._abyss_force_combat_until = (time.monotonic() if started_at is None else started_at) + 5
         return self.scene.set_in_combat()
 
-    def find_abyss_character_info(self):
-        """只识别当前帧的可选角色介绍，空结果也必须属于当前前台代次。"""
-        epoch = getattr(self, '_foreground_epoch', 0)
+    def dismiss_abyss_character_info(self):
+        """Close the optional character introduction shown by some Abyss arenas."""
         header = self.ocr(
             box=self.box_of_screen(0.38, 0.16, 0.85, 0.25),
-            match=abyss_character_info_text)
-        if epoch != getattr(self, '_foreground_epoch', 0):
-            raise ForegroundInputInterrupted('深塔介绍识别期间画面已刷新')
-        return header[0] if header else None
-
-    def _find_abyss_restart_state(self):
-        """按遮挡优先级识别导航页；背景标记不能证明弹窗操作已经完成。"""
-        if header := self.find_abyss_character_info():
-            return 'character_info', header
-        epoch = getattr(self, '_foreground_epoch', 0)
-        states = (
-            ('details', (0.02, 0.25, 0.35, 0.4),
-             r'^\s*(?:环境特性|環境特性|Environment(?:al)?\s*(?:Details|Features))\s*$'),
-            ('overwrite', (0.2, 0.3, 0.8, 0.6), r'是否覆盖|是否覆蓋|overwrite'),
-            ('results', (0.3, 0.7, 0.7, 0.95), r'^\s*(?:确认成绩|確認成績|Confirm\s*Results?)\s*$'),
-            ('confirm', (0.5, 0.5, 0.8, 0.75), r'^\s*(?:确认|確認|确定|確定|Confirm)\s*$'),
-            ('rechallenge', None, r'^\s*(?:重新挑战|重新挑戰|再次挑战|再次挑戰|Rechallenge)\s*$'),
-            ('start', (0.55, 0.75, 0.98, 0.98),
-             r'^\s*(?:挑战开始|挑戰開始|开始挑战|開始挑戰|开启挑战|開啟挑戰|Start\s*Challenge)\s*$'),
-            ('success', (0.3, 0.2, 0.7, 0.4), r'挑战成功|挑戰成功|Challenge\s*(?:Complete|Success)'),
-        )
-        for state, region, pattern in states:
-            kwargs = {'match': re.compile(pattern, re.I)}
-            if region is not None:
-                kwargs['box'] = self.box_of_screen(*region)
-            controls = self.ocr(**kwargs)
-            if epoch != getattr(self, '_foreground_epoch', 0):
-                raise ForegroundInputInterrupted('深塔导航识别期间画面已刷新')
-            if controls:
-                return state, controls[0]
-        marker = self.find_abyss_start_marker() or self.find_f_with_text()
-        if epoch != getattr(self, '_foreground_epoch', 0):
-            raise ForegroundInputInterrupted('深塔开始标记识别期间画面已刷新')
-        return ('arena', marker) if marker else ('unknown', None)
-
-    def dismiss_abyss_character_info(self, time_out=5):
-        """发送一次关闭后只观察，直到新帧能证明介绍消失并进入已知页面。"""
-        deadline = self.business_time() + time_out
-        sent = False
-        while self.business_time() < deadline:
-            try:
-                if not sent:
-                    if not self.find_abyss_character_info():
-                        return False
-                    if self.business_time() >= deadline:
-                        break
-                    # 输入中断可能发生在点击已送达之后；先记录意图，恢复时不能盲目再点。
-                    sent = True
-                    self.click(0.942, 0.058, after_sleep=0)
-                    self.sleep(min(0.5, max(0, deadline - self.business_time())))
-                self.next_frame()
-                state, _ = self._find_abyss_restart_state()
-                if state not in ('character_info', 'unknown'):
-                    return True
-                self.sleep(min(0.1, max(0, deadline - self.business_time())))
-            except ForegroundInputInterrupted:
-                self._recover_foreground_input()
-        self.screenshot('深塔角色介绍关闭结果无法确认')
-        raise RuntimeError('深塔角色介绍关闭结果无法确认')
+            match=re.compile(
+                r'^\s*(?:战斗特色|戰鬥特色|Combat\s+(?:Features|Characteristics|Style))\s*$', re.I))
+        if not header:
+            return False
+        # This overlay's top-right close control skips all introduction pages.
+        self.click(0.942, 0.058, after_sleep=0.5)
+        self.next_frame()
+        return True
 
     def restart_combat_in_abyss(self):
-        """按已发送阶段重开深塔；普通开始保留五秒强制战斗，恢复后先核对倒计时。"""
-        deadline = self.business_time() + 30
-        action = None
-        details_sent = False
-        can_open_pause = True
-        step = 'navigate'
-        # 只接受向下一页的转换。同一个确认仍显示时只等过渡，不重发已接受的动作。
-        transitions = {
-            None: {'overwrite', 'results', 'confirm', 'rechallenge', 'start', 'arena'},
-            'pause': {'overwrite', 'results', 'confirm', 'rechallenge', 'start', 'arena'},
-            'results': {'overwrite', 'rechallenge', 'start', 'confirm', 'arena'},
-            'overwrite': {'rechallenge', 'start', 'confirm', 'arena'},
-            'rechallenge': {'start', 'confirm', 'arena'},
-            'start': {'confirm', 'arena'},
-            'confirm': {'arena'},
-            'arena': {'arena'},
-        }
+        """Restart the current Abyss challenge and return with combat active.
 
-        def fail(message):
-            self.screenshot('深塔重新挑战失败')
-            raise RuntimeError(message)
+        Call from an Abyss arena, its pause/result screen, or its selected floor.
+        Combat detection is forced true for five seconds after pressing F;
+        subsequent combat loops use the usual checks again.
+        """
+        rechallenge_text = re.compile(r'^\s*(?:重新挑战|重新挑戰|再次挑战|再次挑戰|Rechallenge)\s*$',
+                                      re.IGNORECASE)
+        confirm_text = re.compile(r'^\s*(?:确认|確認|确定|確定|Confirm)\s*$', re.IGNORECASE)
+        start_text = re.compile(r'^\s*(?:挑战开始|挑戰開始|开始挑战|開始挑戰|开启挑战|開啟挑戰|Start\s*Challenge)\s*$', re.I)
 
-        def remaining():
-            budget = deadline - self.business_time()
-            if budget <= 0:
-                fail('深塔重新挑战结果无法在规定时间内确认')
-            return budget
+        def dismiss_arena_details():
+            if self.dismiss_abyss_character_info():
+                return True
+            if self.ocr(box=self.box_of_screen(0.02, 0.25, 0.35, 0.4),
+                        match=re.compile(r'^\s*(?:环境特性|環境特性|Environment(?:al)?\s*(?:Details|Features))\s*$', re.I)):
+                self.send_key('esc', after_sleep=0.5)
+                self.next_frame()
+                return True
+            return False
 
         def find_start_for_restart():
-            nonlocal action, details_sent, can_open_pause
-            remaining()
-            state, control = self._find_abyss_restart_state()
-            if state != 'unknown':
-                # Esc 打开暂停菜单仅适用于最初的战斗／死亡页；已识别过导航页后不再猜测入口。
-                can_open_pause = False
-            if state == 'character_info':
-                self.dismiss_abyss_character_info(time_out=min(5, remaining()))
-                return None
-            if state == 'details':
-                if not details_sent:
-                    remaining()
-                    details_sent = True
-                    self.send_key('esc', after_sleep=0)
-                    self.sleep(min(0.5, remaining()))
-                return None
-            if state == 'unknown' and details_sent:
-                return None
-            details_sent = False
-            if state == 'unknown':
-                if action is None and can_open_pause:
-                    remaining()
-                    can_open_pause = False
-                    action = 'pause'
-                    self.send_key('esc', after_sleep=0)
-                    self.sleep(min(1, remaining()))
-                return None
-            if state not in transitions[action]:
-                return None
-            if state == 'arena':
-                # 已到达竞技场后，恢复中的未知画面只能等待，不能又以 Esc 重开整个导航。
-                action = 'arena'
-                return control
-            # 将动作和随后等待拆开；即使点击或 sleep 内恢复，阶段记录也不会被清掉。
-            remaining()
-            action = state
-            if state == 'overwrite':
-                self.send_key('esc', after_sleep=0)
-            else:
-                self.click(control, after_sleep=0)
-            self.sleep(min(0.5 if state == 'overwrite' else 1, remaining()))
-            return None
+            # This help overlay may appear after the arena has already loaded.
+            dismiss_arena_details()
+            marker = self.find_abyss_start_marker()
+            if not marker:
+                handle_restart_dialog()
+            return marker
 
-        def find_arena_f():
-            if not find_start_for_restart():
-                return None
-            epoch = getattr(self, '_foreground_epoch', 0)
-            prompt = self.find_f_with_text()
-            if epoch != getattr(self, '_foreground_epoch', 0):
-                raise ForegroundInputInterrupted('深塔交互提示识别期间画面已刷新')
-            return prompt
+        def handle_restart_dialog():
+            # Result screens ask whether to reuse the current team. A result
+            # can also replace the pause menu if its timer expires meanwhile.
+            if dismiss_arena_details():
+                return
+            if buttons := self.ocr(box=self.box_of_screen(0.5, 0.5, 0.8, 0.75), match=confirm_text):
+                self.click(buttons[0], after_sleep=1)
+            elif buttons := self.ocr(match=rechallenge_text):
+                self.click(buttons[0], after_sleep=1)
+            elif buttons := self.ocr(box=self.box_of_screen(0.55, 0.75, 0.98, 0.98), match=start_text):
+                # Tower success returns to the still-selected floor/team.
+                self.click(buttons[0], after_sleep=1)
 
         previous_skip = self.skip_combat_check
-        self.reset_to_false(reason='重新开始深塔挑战')
+        self.reset_to_false(reason='restart Abyss challenge')
         self.skip_combat_check = True
         try:
-            while self.business_time() < deadline:
-                try:
-                    self.next_frame()
-                    if step == 'start_sent':
-                        # F 内中断不能证明挑战已开始，恢复只观察实际倒计时，不再次 F 或 Esc。
-                        if self.find_abyss_character_info():
-                            self.dismiss_abyss_character_info(time_out=min(5, remaining()))
-                            continue
-                        epoch = getattr(self, '_foreground_epoch', 0)
-                        in_team = self.in_team()[0]
-                        timer = self.get_abyss_remaining_time(force=True) if in_team else None
-                        loaded = self.load_chars() if timer is not None and timer > 0 else False
-                        if epoch != getattr(self, '_foreground_epoch', 0):
-                            raise ForegroundInputInterrupted('深塔开始结果识别期间画面已刷新')
-                        if loaded:
-                            return self.force_abyss_combat()
-                        self.sleep(min(0.1, remaining()))
-                        continue
-                    if not self.wait_until(find_start_for_restart, time_out=remaining()):
-                        fail('无法确认深塔重新挑战的当前页面')
-                    if not self.walk_to_box(find_start_for_restart,
-                                            end_condition=find_arena_f, time_out=remaining()):
-                        fail('无法到达深塔挑战开始位置')
-                    epoch = getattr(self, '_foreground_epoch', 0)
-                    loaded = self.load_chars()
-                    if epoch != getattr(self, '_foreground_epoch', 0):
-                        raise ForegroundInputInterrupted('深塔队伍识别期间画面已刷新')
-                    if not loaded:
-                        fail('无法识别深塔挑战队伍')
-                    if not find_arena_f():
-                        continue
-                    remaining()
-                    step = 'start_sent'
-                    self.send_key('f')
-                    if epoch != getattr(self, '_foreground_epoch', 0):
-                        raise ForegroundInputInterrupted('深塔开始动作期间画面已刷新')
-                    return self.force_abyss_combat()
-                except ForegroundInputInterrupted:
-                    self._recover_foreground_input()
-            fail('深塔重新挑战结果无法在规定时间内确认')
+            dismiss_arena_details()
+            result_confirm_text = re.compile(r'^\s*(?:确认成绩|確認成績|Confirm\s*Results?)\s*$', re.I)
+            result_button = self.ocr(box=self.box_of_screen(0.3, 0.7, 0.7, 0.95), match=result_confirm_text)
+            if not result_button and self.ocr(box=self.box_of_screen(0.3, 0.2, 0.7, 0.4),
+                                              match=re.compile(r'挑战成功|挑戰成功|Challenge\s*(?:Complete|Success)', re.I)):
+                result_button = self.wait_ocr(match=result_confirm_text, time_out=5)
+            if result_button:
+                self.click(result_button[0], after_sleep=1)
+                if self.ocr(box=self.box_of_screen(0.2, 0.3, 0.8, 0.6),
+                            match=re.compile(r'是否覆盖|是否覆蓋|overwrite', re.I)):
+                    self.send_key('esc', after_sleep=0.5)
+            rechallenge = self.ocr(match=rechallenge_text)
+            if not rechallenge and not self.find_abyss_start_marker():
+                if start_buttons := self.ocr(box=self.box_of_screen(0.55, 0.75, 0.98, 0.98), match=start_text):
+                    self.click(start_buttons[0], after_sleep=1)
+                    self.wait_until(self.find_abyss_start_marker, time_out=30,
+                                    raise_if_not_found=True, post_action=handle_restart_dialog)
+                else:
+                    # Active combat and dead characters both use the pause menu.
+                    self.send_key('esc', after_sleep=1)
+                    rechallenge = self.wait_ocr(match=rechallenge_text, time_out=5)
+            if rechallenge:
+                self.click(rechallenge[0], after_sleep=1)
+                self.wait_until(self.find_abyss_start_marker, time_out=30,
+                                raise_if_not_found=True, post_action=handle_restart_dialog)
+            if not self.walk_to_box(find_start_for_restart,
+                                    end_condition=self.find_f_with_text, time_out=30):
+                raise RuntimeError(self.tr('Could not reach the Abyss challenge start'))
+            if not self.load_chars():
+                raise RuntimeError(self.tr('Could not load the Abyss team'))
+            self.send_key('f')
+            return self.force_abyss_combat()
         finally:
             self.skip_combat_check = previous_skip
 
     def wait_combat(self, target=True, time_out=10, raise_if_not_found=True):
-        start = self.business_time()
+        start = time.time()
         result = None
-        while self.business_time() - start < time_out:
-            try:
-                if result := self.in_combat():
-                    break
-                if target:
-                    self.middle_click(interval=0.5)
-                self.sleep(0.02)
-            except ForegroundInputInterrupted:
-                self.wait_foreground_frame()
-                self.on_foreground_resume()
+        while time.time() - start < time_out:
+            if result := self.in_combat():
+                break
+            if target:
+                self.middle_click(interval=0.5)
+            self.sleep(0.02)
 
         if raise_if_not_found and not result:
             raise Exception(self.tr('wait condition failed while walking'))
@@ -719,23 +565,9 @@ class BaseCombatTask(CombatCheck):
             self.switch_healer()
         self.info['Combat Count'] = self.info.get('Combat Count', 0) + 1
         try:
-            while True:
-                try:
-                    if not self.in_combat():
-                        break
-                    current_char = self.get_current_char()
-                    if current_char is None:
-                        self.load_chars()
-                        current_char = self.get_current_char()
-                    if current_char is None:
-                        self.next_frame()
-                        continue
-                    logger.debug(f'combat_once loop {self.chars}')
-                    current_char.perform()
-                except ForegroundInputInterrupted:
-                    # 新帧只能开启新的轮转，不能沿用失焦时已释放的长按和旧角色引用。
-                    self.wait_foreground_frame()
-                    self.on_foreground_resume()
+            while self.in_combat():
+                logger.debug(f'combat_once loop {self.chars}')
+                self.get_current_char().perform()
         except CharDeadException as e:
             raise e
         except NotInCombatException as e:
@@ -861,6 +693,11 @@ class BaseCombatTask(CombatCheck):
             if lowest_buff_remaining:
                 return lowest_buff_remaining
 
+        if self._support_chain_limit_reached(current_char):
+            main_dps = [char for char in candidates if char.is_main_dps]
+            if main_dps:
+                return self._oldest_switch_target(main_dps)
+
         unbuffed_non_main = self._unbuffed_non_main_target(current_char, candidates)
         if unbuffed_non_main:
             return unbuffed_non_main
@@ -871,6 +708,22 @@ class BaseCombatTask(CombatCheck):
                 return self._oldest_switch_target(main_dps)
 
         return self._switch_rule_3_target(candidates)
+
+    def _support_chain_limit_reached(self, current_char):
+        """True when a support was itself reached by a support-to-support switch without intro.
+
+        Supports only count as buffed after leaving with full concerto. When they keep
+        leaving early, unbuffed supports would hand the field to each other and the
+        main DPS never gets a turn, so allow one such hand-off and then return.
+        """
+        return (not current_char.is_main_dps
+                and getattr(self, 'support_chain_without_intro', 0) >= MAX_SUPPORT_CHAIN_WITHOUT_INTRO)
+
+    def _record_switch_chain(self, current_char, switch_to, has_intro):
+        if has_intro or current_char.is_main_dps or switch_to.is_main_dps:
+            self.support_chain_without_intro = 0
+        else:
+            self.support_chain_without_intro = getattr(self, 'support_chain_without_intro', 0) + 1
 
     def _choose_switch_target(self, current_char, has_intro, target_low_con=False):
         candidates = [
@@ -922,8 +775,11 @@ class BaseCombatTask(CombatCheck):
         if candidates_without_switch_cd:
             candidates = candidates_without_switch_cd
 
+        chain_limited = self._support_chain_limit_reached(current_char)
         target = self._choose_switch_target_by_buff_time(current_char, candidates)
-        if target != current_char and not target.is_main_dps and not target.has_buff():
+        if chain_limited and target.is_main_dps:
+            reason = 'support_chain_limit_return_to_main_dps'
+        elif target != current_char and not target.is_main_dps and not target.has_buff():
             reason = f'unbuffed_{target.char_type.value.lower()}'
         elif current_char.is_main_dps and not target.is_main_dps:
             reason = 'lowest_support_buff_remaining'
@@ -975,39 +831,44 @@ class BaseCombatTask(CombatCheck):
         last_click = 0
         start = time.time()
         while True:
-            if not (isinstance(switch_to, ShoreKeeper) and has_intro):
+            in_team, current_index, _ = self.in_team()
+            already_switched = in_team and current_index == switch_to.index
+            if not already_switched and not (isinstance(switch_to, ShoreKeeper) and has_intro):
                 self.check_combat()
             now = time.time()
-            _, current_index, _ = self.in_team()
-            if current_index == current_char.index:
+            if in_team and current_index == current_char.index:
                 self.update_lib_portrait_icon()
-                refreshed_has_intro = has_intro or current_char.is_con_full()
-                if refreshed_has_intro != has_intro:
-                    has_intro = refreshed_has_intro
-                    switch_to = self._choose_switch_target(current_char, has_intro,
-                                                           target_low_con=target_low_con)
-                    if not switch_to or switch_to == current_char:
-                        logger.warning(
-                            f"{current_char} can't find next char to switch to after intro refresh, "
-                            f"performing too fast add a normal attack")
-                        current_char.continues_normal_attack(0.2)
-                        return
-                    logger.info(f'switch_next_char refreshed target after intro became available: {switch_to}')
+                if not has_intro and current_char.is_con_full():
+                    self.sleep(0.02)
+                    if current_char.is_con_full():
+                        has_intro = True
+                        switch_to = self._choose_switch_target(current_char, has_intro,
+                                                               target_low_con=target_low_con)
+                        if not switch_to or switch_to == current_char:
+                            logger.warning(
+                                f"{current_char} can't find next char to switch to after intro "
+                                f"refresh, performing too fast add a normal attack")
+                            current_char.continues_normal_attack(0.2)
+                            return
+                        logger.info(
+                            f'switch_next_char refreshed target after intro became available: '
+                            f'{switch_to}')
                 self._apply_intro_flags(current_char, switch_to, has_intro)
                 if has_intro:
                     current_char.f_break(check_f_on_switch=True)
-            if switch_to.wait_switch():
-                self.click()
-                self.sleep(0.1)
-                continue
-            if now - last_click > 0.1:
-                self.send_key(switch_to.index + 1)
-                self.sleep(0.001)
-                last_click = now
-                self.log_debug('switch not detected, send click')
-                self.click()
-                self.sleep(0.001)
-            in_team, current_index, size = self.in_team()
+            if not already_switched:
+                if switch_to.wait_switch():
+                    self.click()
+                    self.sleep(0.1)
+                    continue
+                if now - last_click > 0.1:
+                    self.send_key(switch_to.index + 1)
+                    self.sleep(0.001)
+                    last_click = now
+                    self.log_debug('switch not detected, send click')
+                    self.click()
+                    self.sleep(0.001)
+                in_team, current_index, _ = self.in_team()
             if not in_team:
                 logger.info(f'not in team while switching chars_{current_char}_to_{switch_to} {now - start}')
                 # if self.debug:
@@ -1031,6 +892,7 @@ class BaseCombatTask(CombatCheck):
                 current_char.switch_out(con_full=has_intro)
                 switch_to.is_current_char = True
                 switch_to.last_switch_in_time = time.time()
+                self._record_switch_chain(current_char, switch_to, has_intro)
                 if has_intro:
                     current_time = time.time()
                     self.add_freeze_duration(current_time, switch_to.intro_motion_freeze_duration, -100)
@@ -1115,33 +977,22 @@ class BaseCombatTask(CombatCheck):
         """战斗结束时调用的清理方法。"""
         current_char = self.get_current_char(raise_exception=False)
         if current_char:
-            previous = getattr(self, '_active_char_rotation', None)
-            self._active_char_rotation = current_char
-            try:
-                current_char.on_combat_end(self.chars)
-            except ForegroundInputInterrupted:
-                # 结束动作也属于旧角色栈；恢复后仅清理新队伍，不重放旧角色的结束技能。
-                self._active_char_rotation = previous
-                self.wait_foreground_frame()
-            finally:
-                self._active_char_rotation = previous
+            current_char.on_combat_end(self.chars)
         for char in self.chars:
             if char:
                 char.reset_state()
 
     def switch_healer(self):
-        while True:
-            try:
-                if self.switch_healer_enabled():
-                    current_char = self.get_current_char()
-                    has_healer = any(char and char.is_healer for char in self.chars)
-                    if current_char and not current_char.is_healer and has_healer:
-                        current_char.switch_other_char(allow_auto_combat=True)
-                return
-            except ForegroundInputInterrupted:
-                self.wait_foreground_frame()
-                self.on_foreground_resume()
-                self.load_chars()
+        if self.switch_healer_enabled():
+            current_char = self.get_current_char()
+            has_healer = any(
+                char and char.is_healer
+                and char.get_switch_priority(current_char=current_char, has_intro=False)
+                > SwitchPriority.NO
+                for char in self.chars
+            )
+            if current_char and not current_char.is_healer and has_healer:
+                current_char.switch_other_char(allow_auto_combat=True)
 
     def switch_healer_enabled(self):
         config_task = self
@@ -1175,6 +1026,10 @@ class BaseCombatTask(CombatCheck):
             self.raise_not_in_combat('combat check not in combat')
 
     def set_key(self, key, box):
+        current_key = self.key_config.get(key)
+        # If the user explicitly configured mouse4, mouse5 or xbutton, never override it
+        if current_key and current_key.lower() in ['mouse4', 'mouse5', 'xbutton1', 'xbutton2']:
+            return
         best = self.find_best_match_in_box(box, ['t', 'e', 'r', 'q'], threshold=0.7)
         logger.debug(f'set_key best match {key}: {best}')
         if best and best.name != self.key_config[key]:
@@ -1231,10 +1086,9 @@ class BaseCombatTask(CombatCheck):
         else:
             if len(self.chars) == 3:
                 self.chars = self.chars[:2]
-                logger.info('team size changed to 2')
+                logger.info(f'team size changed to 2')
 
         apply_team_char_classes(self, self.chars)
-
         for char in self.chars:
             if char is not None:
                 char.reset_state()
@@ -1243,6 +1097,7 @@ class BaseCombatTask(CombatCheck):
                 else:
                     char.is_current_char = False
         self.combat_start = time.time()
+        self.support_chain_without_intro = 0
         if len(self.chars) >= 2:
             if self._char_identity(self.chars) != previous_char_identity:
                 translated_names = []
@@ -1344,136 +1199,57 @@ class BaseCombatTask(CombatCheck):
     def get_current_con(self):
         """获取当前角色的协奏值百分比。
 
+        The concerto bar is a coloured arc on a grey track. It does not fill as a
+        single clockwise sweep, so the value is the share of the ring's angle
+        covered by element-coloured pixels. This needs no per-resolution
+        calibration and counts short arcs that a minimum-area filter would drop.
+
         Returns:
-            float: 协奏值百分比 (0.0 到 1.0)。
+            float: 协奏值百分比 (0.0 到 1.0)。只有整圈都被覆盖时才返回 1。
         """
         box = self.get_con_box()
-        box.confidence = 0
-
-        max_area = 0
-        percent = 0
-        max_is_full = False
         target_index = self._ensure_ring_index()
-
-        cropped = box.crop_frame(self.frame)
-        for i in range(len(con_colors)):
-            if target_index != -1 and i != target_index:
-                continue
-            color_range = con_colors[i]
-            area, is_full = self.count_rings(cropped, color_range,
-                                             1500 / 3840 / 2160 * self.screen_width * self.screen_height)
-            if is_full:
-                max_is_full = is_full
-            if area > max_area:
-                max_area = int(area)
-        if max_is_full:
-            percent = 1
-        if max_is_full:
-            self.con_full_size[str(target_index)] = max_area
-
-        if percent != 1 and self.con_full_size[str(target_index)] > 0:
-            percent = max_area / self.con_full_size[str(target_index)]
-        if not max_is_full and percent >= 1:
-            self.logger.warning(
-                f'is_con_full not full but percent greater than 1, set to 0.99, {percent} {max_is_full}')
-            percent = 0.99
-        if percent > 1:
-            self.logger.error(f'is_con_full percent greater than 1, set to 1, {percent} {max_is_full}')
-            percent = 1
-
+        percent = self.measure_con_arc(box.crop_frame(self.frame), target_index)
         box.confidence = percent
         self.draw_boxes(f'is_con_full_{self}', box)
-        if percent > 1:
-            percent = 1
         return percent
 
-    def count_rings(self, image, color_range, min_area):
-        """在指定图像区域内计算特定颜色范围的能量环数量和状态。
+    def measure_con_arc(self, image, ring_index):
+        """Return the fraction (0..1) of the concerto ring covered by its element colour.
 
         Args:
-            image (numpy.ndarray): 要分析的图像 (通常是协奏值UI区域的截图)。
-            color_range (dict): 目标颜色范围。
-            min_area (float): 认为是有效能量环的最小面积。
-
-        Returns:
-            tuple: (检测到的区域面积 (int), 是否为完整环 (bool))。
+            image (numpy.ndarray): BGR crop of the con box (``get_con_box``).
+            ring_index (int): Index into ``con_colors`` / ``Elements``.
         """
-        # Define the color range
-        lower_bound, upper_bound = color_range_to_bound(color_range)
-        masked_image = image.copy()
+        if image is None or image.size == 0 or ring_index < 0:
+            return 0
         h, w = image.shape[:2]
-        center = (w // 2, h // 2)
-
-        # draw mask
-        r1, r2 = h * 0.35119, h * 0.42261
-        r1 = Decimal(str(r1)).quantize(Decimal('0'), rounding=ROUND_DOWN)
-        r2 = Decimal(str(r2)).quantize(Decimal('0'), rounding=ROUND_UP)
-
-        ring_mask = np.zeros((h, w), dtype=np.uint8)
-        cv2.circle(ring_mask, center, int(r2), 255, -1)
-        cv2.circle(ring_mask, center, int(r1), 0, -1)
-        masked_image = cv2.bitwise_and(masked_image, masked_image, mask=ring_mask)
-
-        # Perform closing operation (Dilation followed by Erosion)
-        raw_mask = cv2.inRange(masked_image, lower_bound, upper_bound)
-        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
-        closed_mask = cv2.morphologyEx(raw_mask, cv2.MORPH_CLOSE, kernel)
-        closed_mask[center[1] - 1:center[1] + 2, center[0] + 1:] = \
-            raw_mask[center[1] - 1:center[1] + 2, center[0] + 1:]
-
-        # Find connected components
-        num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(closed_mask, connectivity=8)
-
-        # Function to check if a component forms a ring
-        def is_full_ring(component_mask):
-            # Find contours
-            contours, _ = cv2.findContours(component_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            if len(contours) != 1:
-                return False
-            contour = contours[0]
-
-            # Check if the contour is closed by checking if the start and end points are the same
-            # if cv2.arcLength(contour, True) > 0:
-            #     return True
-            # Approximate the contour with polygons.
-            epsilon = 0.05 * cv2.arcLength(contour, True)
-            approx = cv2.approxPolyDP(contour, epsilon, True)
-
-            # Check if the polygon is closed (has no gaps) and has a reasonable number of vertices for a ring.
-            if not cv2.isContourConvex(approx) or len(approx) < 4:
-                return False
-
-            # All conditions met, likely a close ring.
-            return True
-
-        # output_image = image.copy()
-        # Iterate over each component
-        ring_count = 0
-        is_full = False
-        the_area = 0
-        for label in range(1, num_labels):
-            x, y, width, height, area = stats[label, :5]
-            bounding_box_area = width * height
-            component_mask = (labels == label).astype(np.uint8) * 255
-            # color = colors[label % len(colors)]
-            # mask = labels == label
-            # output_image[mask] = color
-            if bounding_box_area >= min_area:
-                # Select a color from the list based on the label index
-                if is_full_ring(component_mask):
-                    is_full = True
-                the_area = area
-                ring_count += 1
-
-        # Save or display the image with contours
-        # cv2.imwrite(fr'test\count_rings_{is_full}_{self.screen_width}_mask.png', output_image)
-        # cv2.imwrite(fr'test\count_rings_{is_full}_{self.screen_width}.png', masked_image)
-        if ring_count > 1:
-            is_full = False
-            the_area = 0
-            self.logger.warning(f'is_con_full found multiple rings {ring_count}')
-
-        return the_area, is_full
+        center_y, center_x = (h - 1) / 2, (w - 1) / 2
+        hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+        yy, xx = np.mgrid[0:h, 0:w]
+        distance = np.hypot(yy - center_y, xx - center_x)
+        band = (distance >= h * CON_RING_INNER_RATIO) & (distance <= h * CON_RING_OUTER_RATIO + 1)
+        hue_diff = np.abs(hsv[..., 0].astype(np.int16) - con_hues[ring_index])
+        hue_diff = np.minimum(hue_diff, 180 - hue_diff)
+        mask = (band & (hue_diff <= CON_HUE_TOLERANCE) & (hsv[..., 1] >= CON_MIN_SATURATION)
+                & (hsv[..., 2] >= CON_MIN_VALUE))
+        angles = (np.degrees(np.arctan2(xx - center_x, center_y - yy)) + 360) % 360
+        bin_size = 360 / CON_ANGLE_BINS
+        counts = np.bincount((angles[mask] / bin_size).astype(int) % CON_ANGLE_BINS,
+                             minlength=CON_ANGLE_BINS)
+        covered = counts >= CON_MIN_PIXELS_PER_BIN
+        if covered.all():
+            return 1
+        if not covered.any():
+            return 0
+        # Bridge single-bin gaps left by the white tick marks crossing the ring.
+        bridged = covered.copy()
+        for i in range(CON_ANGLE_BINS):
+            if not covered[i] and covered[i - 1] and covered[(i + 1) % CON_ANGLE_BINS]:
+                bridged[i] = True
+        if bridged.all():
+            return 1
+        return min(float(bridged.sum()) / CON_ANGLE_BINS, 0.99)
 
     def update_lib_portrait_icon(self):
         # self.ensure_con_lib_boxes()
@@ -1527,6 +1303,21 @@ con_colors = [  # 不同角色属性的协奏值能量环的颜色范围列表�
         'b': (145, 175)  # Blue range
     }
 ]
+
+def _con_color_hue(color_range):
+    center = np.uint8([[[sum(color_range['b']) // 2, sum(color_range['g']) // 2, sum(color_range['r']) // 2]]])
+    return int(cv2.cvtColor(center, cv2.COLOR_BGR2HSV)[0, 0, 0])
+
+
+con_hues = [_con_color_hue(color_range) for color_range in con_colors]  # OpenCV hue (0-179) per element
+MAX_SUPPORT_CHAIN_WITHOUT_INTRO = 1  # support-to-support switches without intro before returning to main DPS
+CON_RING_INNER_RATIO = 0.35119  # ring band radius as a fraction of the con box height
+CON_RING_OUTER_RATIO = 0.42261
+CON_ANGLE_BINS = 72  # 5 degrees per bin
+CON_HUE_TOLERANCE = 8
+CON_MIN_SATURATION = 100  # filled arc ~130-160; the empty grey track is ~40-65
+CON_MIN_VALUE = 170  # filled arc ~215-235; the empty track is ~120-170
+CON_MIN_PIXELS_PER_BIN = 3
 
 con_templates = [  # 协奏值能量环的模板名称列表 (对应 `con_colors`)。
     'con_spectro',

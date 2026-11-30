@@ -1,7 +1,6 @@
 import os
 import re
 import threading
-import time
 from concurrent.futures import ThreadPoolExecutor
 
 import cv2
@@ -9,10 +8,13 @@ import numpy as np
 
 from ok.device.capture import HwndWindow, BrowserCaptureMethod, update_capture_method, NemuIpcCaptureMethod, \
     ADBCaptureMethod
-from ok.device.interaction import NonoInteraction, BrowserInteraction, ADBInteraction
-from ok.device.interaction_methods.post_message_test import PostMessageTestInteraction
-from ok.task.exceptions import TaskDisabledException
+from ok.device.interaction import PostMessageInteraction, GenshinInteraction, ForegroundPostMessageInteraction, \
+    PynputInteraction, PyDirectInteraction, BrowserInteraction, ADBInteraction
+from ok.device.interaction_methods.child_session import ChildSessionInteraction
 from ok.core.events import communicate
+
+# The child-session capture method and interaction share this name (app config 'child_session').
+CHILD_SESSION = 'ChildSession'
 from ok.util.collection import parse_ratio
 from ok.util.config import Config
 from ok.util.file import delete_if_exists
@@ -44,31 +46,6 @@ def method_name(method):
     return method.__name__ if isinstance(method, type) else str(method)
 
 
-def normalize_pc_interaction(interaction):
-    """旧值继续迁移到 nono；实验后台必须由新标识明确选择。"""
-    if isinstance(interaction, list):
-        for item in interaction:
-            normalize_pc_interaction(item)
-        return 'nono'
-    if interaction is None or interaction == '':
-        return 'nono'
-    if interaction is NonoInteraction:
-        return 'nono'
-    name = interaction.__name__ if isinstance(interaction, type) else interaction
-    if name == 'post_message_test' or interaction is PostMessageTestInteraction:
-        return 'post_message_test'
-    accepted = {'nono', 'nonointeraction', 'pynput', 'pynputinteraction', 'postmessage', 'postmessageinteraction',
-                'genshin', 'genshininteraction', 'foregroundpostmessage',
-                'foregroundpostmessageinteraction', 'pydirect', 'pydirectinteraction'}
-    if isinstance(name, str) and name.strip().lower() in accepted:
-        return 'nono'
-    raise ValueError('不支持该 PC 输入方案')
-
-
-PC_INTERACTIONS = {'nono': NonoInteraction, 'post_message_test': PostMessageTestInteraction}
-BACKGROUND_CAPTURE_METHODS = frozenset(('WGC', 'WGC_HDR', 'BitBlt_RenderFull'))
-
-
 class DeviceManager:
 
     def __init__(self, app_config, exit_event=None, global_config=None):
@@ -76,11 +53,6 @@ class DeviceManager:
         self._device = None
         self._adb = None
         self.executor = None
-        self._binding_lock = threading.RLock()
-        self._binding_condition = threading.Condition()
-        self._binding_requested = 0
-        self._binding_completed = 0
-        self._binding_error = None
         self.capture_method = None
         self.global_config = global_config
         self._adb_lock = threading.Lock()
@@ -94,6 +66,10 @@ class DeviceManager:
         self.windows_capture_config = app_config.get('windows')
         self.adb_capture_config = app_config.get('adb')
         self.browser_config = app_config.get('browser')
+        # Optional: run the Windows game in a child session (requires a 'windows' config).
+        self.child_session_config = app_config.get('child_session') if app_config.get('windows') else None
+        self._child_session_client = None
+        self._pc_hwnd_window = None
         self.debug = app_config.get('debug')
         self.interaction = None
         self.device_dict = {}
@@ -106,16 +82,6 @@ class DeviceManager:
                               'selected_hwnd': 0, 'interaction': ''})
         self.handler = Handler(exit_event, 'RefreshAdb')
         if self.windows_capture_config is not None:
-            from ok.device.interaction_methods.foreground_input import get_shared_foreground_input
-            if hasattr(exit_event, 'bind_stop'):
-                exit_event.bind_stop(get_shared_foreground_input())
-            declared = self.windows_capture_config.get('interaction')
-            normalize_pc_interaction(declared)
-            if 'post_message_test' not in (declared if isinstance(declared, list) else [declared]):
-                self.windows_capture_config['interaction'] = normalize_pc_interaction(declared)
-            selected = normalize_pc_interaction(self.config.get('interaction'))
-            self.win_interaction_class = PC_INTERACTIONS[selected]
-            self._save_pc_interaction()
             if isinstance(self.windows_capture_config.get('exe'), str):
                 self.windows_capture_config['exe'] = [self.windows_capture_config.get('exe')]
 
@@ -124,50 +90,50 @@ class DeviceManager:
                                           hwnd_class=self.windows_capture_config.get('hwnd_class'),
                                           global_config=self.global_config, device_manager=self,
                                           top_hwnd_class=self.windows_capture_config.get('top_hwnd_class'))
+            interaction = self.windows_capture_config.get('interaction')
+            if isinstance(interaction, list):
+                if interaction:
+                    selected_interaction = interaction[0]
+                else:
+                    selected_interaction = 'Pynput'
+            else:
+                selected_interaction = interaction
+
+            saved_interaction = self.config.get('interaction')
+            if saved_interaction:
+                if isinstance(interaction, list):
+                    for item in interaction:
+                        item_name = item.__name__ if isinstance(item, type) else item
+                        if saved_interaction == item_name:
+                            selected_interaction = item
+                            break
+                else:
+                    item_name = interaction.__name__ if isinstance(interaction, type) else interaction
+                    if saved_interaction == item_name:
+                        selected_interaction = interaction
+                if saved_interaction == CHILD_SESSION and self.child_session_config:
+                    selected_interaction = CHILD_SESSION
+
+            if selected_interaction == CHILD_SESSION:
+                self.win_interaction_class = ChildSessionInteraction
+            elif selected_interaction == 'PostMessage':
+                self.win_interaction_class = PostMessageInteraction
+            elif selected_interaction == 'Genshin':
+                self.win_interaction_class = GenshinInteraction
+            elif selected_interaction == 'ForegroundPostMessage':
+                self.win_interaction_class = ForegroundPostMessageInteraction
+            elif selected_interaction == 'Pynput':
+                self.win_interaction_class = PynputInteraction
+            elif selected_interaction == 'PyDirect':
+                self.win_interaction_class = PyDirectInteraction
+            elif selected_interaction:
+                self.win_interaction_class = selected_interaction
+            else:
+                self.win_interaction_class = PynputInteraction
         else:
             self.hwnd_window = None
 
         logger.info('__init__ end')
-
-    def _save_pc_interaction(self):
-        try:
-            self.config['interaction'] = normalize_pc_interaction(self.win_interaction_class)
-        except Exception as error:
-            logger.warning(f'输入方式配置保存失败：{error}')
-
-    @property
-    def interaction(self):
-        return getattr(self, '_interaction', None)
-
-    @interaction.setter
-    def interaction(self, interaction):
-        previous = getattr(self, '_interaction', None)
-        if previous is not None and previous is not interaction:
-            self.release_input(raise_on_error=True)
-        self._interaction = interaction
-
-    def release_input(self, raise_on_error=False):
-        interaction = self.interaction
-        if interaction is not None:
-            try:
-                interaction.release_all()
-            except Exception as error:
-                logger.error(f'设备输入清理失败：{error}')
-                if raise_on_error:
-                    raise
-                return False
-        return True
-
-    @property
-    def capture_method(self):
-        return getattr(self, '_capture_method', None)
-
-    @capture_method.setter
-    def capture_method(self, capture):
-        previous = getattr(self, '_capture_method', None)
-        if previous is not None and previous is not capture:
-            self.release_input(raise_on_error=True)
-        self._capture_method = capture
 
     def stop_hwnd(self):
         if self.hwnd_window:
@@ -177,7 +143,6 @@ class DeviceManager:
 
     def close(self):
         """Stop capture resources before Qt/Python teardown begins."""
-        self.release_input()
         hwnd_window = self.hwnd_window
         if hwnd_window is not None:
             hwnd_window.stop()
@@ -189,9 +154,23 @@ class DeviceManager:
                 capture_method.close()
             except Exception as e:
                 logger.error(f'capture method close failed: {e}')
+        self.end_child_session()
+
+    def end_child_session(self):
+        """The child session lives and dies with this app: sign it out on exit."""
+        if not self.child_session_config or getattr(self, '_child_session_ended', False):
+            return
+        self._child_session_ended = True
+        try:
+            from ok.child_session import win_api
+            session = win_api.child_session_id()
+            if session is not None:
+                logger.info(f'signing out child session {session}')
+                win_api.logoff(session, wait=False)
+        except Exception as e:
+            logger.error(f'child session sign-out failed: {e}')
 
     def select_hwnd(self, exe, hwnd):
-        self.release_input()
         self.config['selected_exe'] = exe
         self.config['selected_hwnd'] = hwnd
 
@@ -204,7 +183,7 @@ class DeviceManager:
         with self._adb_lock:
             if self._adb is None:
                 import adbutils
-                logger.debug('init adb')
+                logger.debug(f'init adb')
                 from adbutils._utils import _get_bin_dir
                 bin_dir = _get_bin_dir()
                 exe = os.path.join(bin_dir, "adb.exe" if os.name == 'nt' else 'adb')
@@ -231,7 +210,7 @@ class DeviceManager:
                 try:
                     proc.kill()
                 except Exception as e:
-                    logger.error('kill adb server failed', e)
+                    logger.error(f'kill adb server failed', e)
         logger.info('try kill adb end')
 
     def adb_connect(self, addr, try_connect=True):
@@ -239,7 +218,7 @@ class DeviceManager:
         try:
             for device in self.adb.list():
                 if self.exit_event.is_set():
-                    logger.error("adb_connect exit_event is set")
+                    logger.error(f"adb_connect exit_event is set")
                     return None
                 if device.serial == addr:
                     if device.state == 'offline':
@@ -331,8 +310,22 @@ class DeviceManager:
 
             if width != 0:
                 pc_device["resolution"] = f"{width}x{height}"
+            self._report_child_session_window(pc_device)
             self._replace_pc_devices({imei: pc_device})
             return imei
+
+    def _report_child_session_window(self, pc_device):
+        """With the ChildSession capture the game window lives in the child session, not on
+        this desktop; report its state there."""
+        from ok.device.capture_methods.child_session import ChildSessionCaptureMethod
+        if self.config.get('capture') != CHILD_SESSION or not isinstance(self.capture_method,
+                                                                       ChildSessionCaptureMethod):
+            return
+        window = self.capture_method.hwnd_window
+        pc_device['connected'] = window.exists
+        if window.exists:
+            pc_device['width'], pc_device['height'] = window.width, window.height
+            pc_device['resolution'] = f'{window.width}x{window.height}'
 
     def update_browser_device(self):
         if self.browser_config and windows_graphics_available():
@@ -351,6 +344,20 @@ class DeviceManager:
                 "connected": connected,
                 "resolution": f"{width}x{height}"
             }
+
+    def child_session_client(self):
+        """The agent client for the child-session capture and interaction (created on first use)."""
+        if self._child_session_client is None:
+            from ok.child_session.client import AgentClient
+            from ok.child_session.host import project_dir
+            self._child_session_client = AgentClient(project_dir())
+        return self._child_session_client
+
+    def uses_child_session(self):
+        """True when the PC game runs in the child session (the ChildSession capture is selected)."""
+        preferred = self.get_preferred_device()
+        return (bool(self.child_session_config) and preferred is not None
+                and preferred.get('device') == 'windows' and self.config.get('capture') == CHILD_SESSION)
 
     def do_refresh(self, current=False):
         try:
@@ -412,7 +419,7 @@ class DeviceManager:
                 logger.debug(f'ThreadPoolExecutor failed during shutdown: {e}')
             else:
                 raise
-        logger.debug('refresh_phones done')
+        logger.debug(f'refresh_phones done')
 
     def refresh_emulators(self, current=False):
         if self.adb_capture_config is None:
@@ -479,7 +486,7 @@ class DeviceManager:
                 else:
                     logger.warning(f'resolution error {device.serial} {self.supported_ratio} {width, height}')
             else:
-                logger.info('get_resolution capture frame is None')
+                logger.info(f'get_resolution capture frame is None')
         return width, height
 
     def set_preferred_device(self, imei=None, index=-1):
@@ -490,20 +497,18 @@ class DeviceManager:
             imei = self.config.get("preferred")
         preferred = self.device_dict.get(imei)
         if preferred is None:
-            local_configured = self.windows_capture_config is not None or self.adb_capture_config is not None
-            for device in self.device_dict.values():
-                # 绑定浏览器会启动云游戏；同时支持本地设备时必须由用户选择云端。
-                if local_configured and device.get('device') == 'browser':
-                    continue
-                if preferred is None or device.get('connected'):
-                    preferred = device
-            if preferred is None:
-                logger.warning('没有可自动选择的设备')
+            if len(self.device_dict) > 0:
+                connected_device = None
+                for device in self.device_dict.values():
+                    if device.get('connected') or connected_device is None:
+                        connected_device = device
+                logger.info(f'first start use first or connected device {connected_device}')
+                preferred = connected_device
+                imei = preferred['imei']
+            else:
+                logger.warning(f'no devices')
                 return
-            imei = preferred['imei']
-            logger.info(f'自动选择设备：{preferred}')
         if self.config.get("preferred") != imei:
-            self.release_input()
             logger.info(f'preferred device did change {imei}')
             self.config["preferred"] = imei
             if preferred.get('device') == 'windows' and preferred.get('real_hwnd'):
@@ -547,7 +552,7 @@ class DeviceManager:
                 if image is not None:
                     return image
                 else:
-                    logger.error("Screencap image decode error, probably disconnected")
+                    logger.error(f"Screencap image decode error, probably disconnected")
         except Exception as e:
             logger.error('screencap', e)
 
@@ -585,7 +590,17 @@ class DeviceManager:
         return preferred
 
     def get_preferred_capture(self):
-        return self.config.get("capture")
+        """Return the capture method in effect for the preferred device.
+
+        The saved ``capture`` value can belong to another device type (for
+        example ``browser`` after switching to a PC window), so fall back to the
+        device's first available method in that case.
+        """
+        selected = self.config.get("capture")
+        available = self.available_capture_methods()
+        if not available or selected in available:
+            return selected
+        return available[0]
 
     def available_capture_methods(self, device=None):
         """Return valid capture method identifiers for a selected device."""
@@ -597,8 +612,8 @@ class DeviceManager:
             configured = (self.windows_capture_config or {}).get('capture_method', [])
             methods = configured if isinstance(configured, list) else [configured]
             names = [method_name(item) for item in (methods or ['windows']) if item]
-            if normalize_pc_interaction(getattr(self, 'config', {}).get('interaction')) == 'post_message_test':
-                names = [name for name in names if name in BACKGROUND_CAPTURE_METHODS]
+            if self.child_session_config:
+                names.append(CHILD_SESSION)
             return names
         if kind == 'browser':
             return ['browser']
@@ -621,9 +636,12 @@ class DeviceManager:
             return []
         kind = device.get('device')
         if kind == 'windows':
-            declared = (self.windows_capture_config or {}).get('interaction')
-            values = declared if isinstance(declared, list) else [declared]
-            return list(dict.fromkeys(['nono', *(normalize_pc_interaction(value) for value in values)]))
+            configured = (self.windows_capture_config or {}).get('interaction', [])
+            methods = configured if isinstance(configured, list) else [configured]
+            names = [method_name(item) for item in (methods or ['Pynput']) if item]
+            if self.child_session_config:
+                names.append(CHILD_SESSION)
+            return names
         if kind == 'browser':
             return ['BrowserInteraction']
         if kind == 'adb':
@@ -639,39 +657,51 @@ class DeviceManager:
             self.config.save_file()
 
     def set_capture(self, capture):
-        preferred = self.get_preferred_device()
-        if (preferred and preferred.get('device') == 'windows'
-                and getattr(self, 'win_interaction_class', None) is PostMessageTestInteraction
-                and capture not in BACKGROUND_CAPTURE_METHODS):
-            raise ValueError('后台测试只支持 WGC、WGC_HDR 或 BitBlt_RenderFull 捕获')
         if self.config.get("capture") != capture:
-            self.release_input(raise_on_error=True)
+            previous = self.config.get("capture")
             self.config['capture'] = capture
+            # The child-session capture and input both go through the agent, so they pair up.
+            if capture == CHILD_SESSION and self.config.get('interaction') != CHILD_SESSION:
+                self._interaction_before_child_session = self.config.get('interaction')
+                self.config['interaction'] = CHILD_SESSION
+                self.win_interaction_class = ChildSessionInteraction
+            elif previous == CHILD_SESSION and self.config.get('interaction') == CHILD_SESSION:
+                restore = getattr(self, '_interaction_before_child_session', None)
+                names = self.available_interaction_methods({'device': 'windows'})
+                restore = restore if restore in names and restore != CHILD_SESSION else (names[0] if names else '')
+                self.config['interaction'] = ''
+                self.set_interaction(restore)
             self.start()
 
     def set_interaction(self, interaction):
-        preferred = self.get_preferred_device()
-        kind = preferred.get('device') if preferred else 'windows'
-        if kind != 'windows':
-            expected = BrowserInteraction if kind == 'browser' else ADBInteraction
-            if interaction not in (expected, expected.__name__):
-                raise ValueError('该设备不支持请求的输入方案')
-            # 云端和 ADB 由绑定流程创建固定输入方式，保留 Windows 的已保存选择。
-            return
-        interaction = normalize_pc_interaction(interaction)
-        interaction_class = PC_INTERACTIONS[interaction]
-        changed = self.config.get('interaction') != interaction or self.win_interaction_class is not interaction_class
-        executor = getattr(self, 'executor', None)
-        if changed and executor is not None and (not executor.paused or executor.current_task is not None):
-            raise RuntimeError('请先停止任务，再切换输入方式')
-        if changed or not isinstance(self.interaction, interaction_class):
-            self.release_input(raise_on_error=True)
-            self.win_interaction_class = interaction_class
-            # 配置声明保留可选列表，不能把用户选择反写成唯一可用方式。
-            if self.windows_capture_config is not None and not isinstance(self.windows_capture_config.get('interaction'), list):
-                self.windows_capture_config['interaction'] = normalize_pc_interaction(
-                    self.windows_capture_config.get('interaction'))
-            self._save_pc_interaction()
+        interaction_name = interaction.__name__ if isinstance(interaction, type) else interaction
+        
+        config_interaction = self.windows_capture_config.get('interaction') if self.windows_capture_config else None
+        if isinstance(interaction, str):
+            if isinstance(config_interaction, list):
+                for item in config_interaction:
+                    if isinstance(item, type) and item.__name__ == interaction:
+                        interaction = item
+                        break
+            elif isinstance(config_interaction, type) and config_interaction.__name__ == interaction:
+                interaction = config_interaction
+
+        if self.config.get("interaction") != interaction_name:
+            self.config['interaction'] = interaction_name
+            if interaction == CHILD_SESSION:
+                self.win_interaction_class = ChildSessionInteraction
+            elif interaction == 'PostMessage':
+                self.win_interaction_class = PostMessageInteraction
+            elif interaction == 'Genshin':
+                self.win_interaction_class = GenshinInteraction
+            elif interaction == 'ForegroundPostMessage':
+                self.win_interaction_class = ForegroundPostMessageInteraction
+            elif interaction == 'Pynput':
+                self.win_interaction_class = PynputInteraction
+            elif interaction and interaction != 'PyDirect':
+                self.win_interaction_class = interaction
+            else:
+                self.win_interaction_class = PyDirectInteraction
             self.start()
 
     def get_hwnd_name(self):
@@ -683,82 +713,32 @@ class DeviceManager:
             self.hwnd_window = HwndWindow(self.exit_event, title, exe, frame_width, frame_height, player_id,
                                           hwnd_class, global_config=self.global_config, device_manager=self, top_hwnd_class=top_hwnd_class)
         else:
-            if (self.hwnd_window.title != title or self.hwnd_window.exe_names != ([exe] if isinstance(exe, str) else exe)
-                    or self.hwnd_window.hwnd_class != hwnd_class or self.hwnd_window.top_hwnd_class != top_hwnd_class):
-                self.release_input()
             self.hwnd_window.update_window(title, exe, frame_width, frame_height, player_id, hwnd_class, top_hwnd_class)
 
     def use_windows_capture(self):
         selected_method = self.config.get('capture')
-        capture_config = self.windows_capture_config
-        valid_methods = capture_config.get('capture_method', [])
-        if getattr(self, 'win_interaction_class', None) is PostMessageTestInteraction:
-            # 限制整个回退列表，防止 WGC 失败后退到含其它窗口的桌面截图。
-            valid_methods = [item for item in valid_methods if method_name(item) in BACKGROUND_CAPTURE_METHODS]
-            if not valid_methods:
-                raise ValueError('后台测试需要 WGC、WGC_HDR 或 BitBlt_RenderFull 捕获')
-            capture_config = {**capture_config, 'capture_method': valid_methods}
+        if selected_method == CHILD_SESSION and self.child_session_config:
+            self._use_child_session_capture()
+            return
+        self._leave_child_session()
+        valid_methods = self.windows_capture_config.get('capture_method', [])
         if not selected_method or selected_method not in valid_methods:
              if valid_methods:
                  selected_method = valid_methods[0]
-        self.capture_method = update_capture_method(capture_config, self.capture_method, self.hwnd_window,
+        self.capture_method = update_capture_method(self.windows_capture_config, self.capture_method, self.hwnd_window,
                                                     exit_event=self.exit_event, selected_method=selected_method)
         if self.capture_method is None:
-            logger.error('cant find a usable windows capture')
+            logger.error(f'cant find a usable windows capture')
         else:
             logger.info(f'capture method {type(self.capture_method)}')
             if self.interaction:
                 self.interaction.capture = self.capture_method
 
     def start(self):
-        with self._binding_condition:
-            self._binding_requested += 1
-            self._binding_error = None
-        self.handler.post(self._bind_pending, remove_existing=True)
-
-    def _bind_pending(self):
-        with self._binding_condition:
-            requested = self._binding_requested
-        error = None
-        try:
-            self.do_start()
-        except BaseException as caught:
-            error = caught
-            raise
-        finally:
-            with self._binding_condition:
-                self._binding_completed = requested
-                self._binding_error = error
-                self._binding_condition.notify_all()
-
-    def wait_for_binding(self, time_out=10, cancel_check=None):
-        """等待最近一次异步绑定，避免准备与首帧操作旧输入对象。"""
-        deadline = time.monotonic() + time_out
-        while True:
-            if self.exit_event.is_set():
-                raise TaskDisabledException()
-            if cancel_check is not None:
-                if cancel_check():
-                    raise TaskDisabledException()
-            with self._binding_condition:
-                if self._binding_completed >= self._binding_requested:
-                    if self._binding_error is not None:
-                        raise RuntimeError('设备绑定失败') from self._binding_error
-                    return self.interaction
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError('等待设备绑定完成超时')
-                self._binding_condition.wait(min(0.05, remaining))
+        self.handler.post(self.do_start, remove_existing=True, skip_if_running=True)
 
     def do_start(self, notify=True):
-        lock = getattr(self, '_binding_lock', None)
-        if lock is None:
-            lock = self._binding_lock = threading.RLock()
-        with lock:
-            return self._do_start(notify)
-
-    def _do_start(self, notify=True):
-        logger.debug('do_start')
+        logger.debug(f'do_start')
         preferred = self.get_preferred_device()
         if preferred is None:
             if self.device_dict:
@@ -767,11 +747,10 @@ class DeviceManager:
                 communicate.adb_devices.emit(True)
             return
 
+        # Give the PC window tracker back first; the ChildSession capture swaps it out again.
+        self._leave_child_session()
+
         if preferred['device'] == 'windows':
-            normalize_pc_interaction(self.windows_capture_config.get('interaction'))
-            selected = normalize_pc_interaction(self.config.get('interaction'))
-            self.win_interaction_class = PC_INTERACTIONS[selected]
-            self._save_pc_interaction()
             title = self.windows_capture_config.get('title')
             exe = self.windows_capture_config.get('exe')
             if not exe and not title and preferred.get('real_hwnd'):
@@ -815,7 +794,7 @@ class DeviceManager:
                     logger.info(f'use ipc capture {preferred}')
                 else:
                     if not isinstance(self.capture_method, ADBCaptureMethod):
-                        logger.debug('use adb capture')
+                        logger.debug(f'use adb capture')
                         if self.capture_method is not None:
                             self.capture_method.close()
                         self.capture_method = ADBCaptureMethod(self, self.exit_event, width=width,
@@ -842,6 +821,30 @@ class DeviceManager:
         if notify:
             communicate.adb_devices.emit(True)
 
+    def _use_child_session_capture(self):
+        """The ChildSession capture: frames and window state come from the agent in the
+        child session, and tasks see its window instead of the host's (empty) one."""
+        from ok.device.capture_methods.child_session import ChildSessionCaptureMethod, ChildSessionWindow
+        client = self.child_session_client()
+        if not isinstance(self.capture_method, ChildSessionCaptureMethod):
+            if self.capture_method is not None:
+                self.capture_method.close()
+            window = ChildSessionWindow(client, self.exit_event)
+            self.capture_method = ChildSessionCaptureMethod(client, window, self.exit_event)
+        if self.hwnd_window is not self.capture_method.hwnd_window:
+            if self.hwnd_window is not None and not isinstance(self.hwnd_window, ChildSessionWindow):
+                self._pc_hwnd_window = self.hwnd_window
+            self.hwnd_window = self.capture_method.hwnd_window
+        if self.interaction:
+            self.interaction.capture = self.capture_method
+
+    def _leave_child_session(self):
+        """Give the host window tracker back when the ChildSession capture is not in use."""
+        from ok.device.capture_methods.child_session import ChildSessionWindow
+        if isinstance(self.hwnd_window, ChildSessionWindow):
+            self.hwnd_window = self._pc_hwnd_window
+            self._pc_hwnd_window = None
+
     def update_resolution_for_hwnd(self):
         if self.hwnd_window is not None and self.hwnd_window.frame_aspect_ratio == 0 and self.adb_capture_config:
             width, height = self.get_resolution()
@@ -858,7 +861,7 @@ class DeviceManager:
                 logger.info(f'get device adb device addr changed {preferred}')
                 self._device = self.adb_connect(preferred.get('address'))
         else:
-            logger.error('self.get_preferred_device returned None')
+            logger.error(f'self.get_preferred_device returned None')
         return self._device
 
     def adb_kill_server(self):
@@ -882,7 +885,6 @@ class DeviceManager:
         pass
 
     def clear_devices(self):
-        self.release_input()
         logger.info('clear_devices')
         self.device_dict.clear()
         self.config['preferred'] = ''
@@ -901,7 +903,7 @@ class DeviceManager:
 
     def device_connected(self):
         preferred = self.get_preferred_device()
-        if preferred['device'] == 'windows' or preferred['device'] == 'browser':
+        if preferred['device'] in ('windows', 'browser'):
             return True
         elif self.device is not None:
             try:
@@ -913,8 +915,7 @@ class DeviceManager:
 
     def get_exe_path(self, device):
         path = device.get('full_path')
-        if device.get(
-                'device') == 'windows' and self.windows_capture_config:
+        if device.get('device') == 'windows' and self.windows_capture_config:
             if not path or path == "none":
                 path = None
             if calculate := self.windows_capture_config.get(
@@ -982,7 +983,6 @@ class DeviceManager:
         logger.info(f'update_capture {config}')
         if 'windows' in config:
             win_config = config['windows']
-            normalize_pc_interaction(win_config.get('interaction', self.windows_capture_config.get('interaction')))
             reset_selected_hwnd = any(
                 key in win_config for key in ('title', 'exe', 'hwnd_class', 'top_hwnd_class', 'selected_hwnd')
             )
@@ -1103,8 +1103,6 @@ class DeviceManager:
     def ensure_capture(self, config: dict):
         import time
         logger.info(f'ensure_capture {config}')
-        if 'windows' in config:
-            normalize_pc_interaction(config['windows'].get('interaction', self.windows_capture_config.get('interaction')))
         self.clear_devices()
         if 'windows' in config:
             win_config = config['windows']
@@ -1136,8 +1134,7 @@ class DeviceManager:
             if 'capture_method' in win_config:
                 self.set_capture(win_config['capture_method'])
             else:
-                methods = self.available_capture_methods(pc)
-                self.set_capture(methods[0] if self.win_interaction_class is PostMessageTestInteraction and methods else 'windows')
+                self.set_capture('windows')
                 
             if 'resolution' in win_config:
                 resolution = win_config['resolution']

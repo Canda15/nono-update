@@ -11,12 +11,9 @@ from pathlib import Path
 
 from ok import Logger
 from ok.util.config import Config
-from ok.util.file import read_json_file, write_json_file
 
 logger = Logger.get_logger(__name__)
 
-CUSTOM_CHAR_FOLDER = "custom_chars"
-CUSTOM_CHAR_MODES_FILE = "custom_chars.json"
 CUSTOM_TEAM_FOLDER = "custom_teams"
 TEAM_MANIFEST_FILE = "team.json"
 TEAM_CODE_MODE_IMPORT = "import"
@@ -35,12 +32,11 @@ CHARACTER_DISPLAY_NAMES = {
     "YangYangSp": "Yangyang: Xuanling",
 }
 
-_custom_class_cache = {}
-_team_class_cache = {}
+_team_class_cache: dict[tuple[str, str], tuple[int, int, type]] = {}
 # Framework character sources never change at runtime, but the team code checks read
 # them once per member per team, which turns a scan over every team into a hundred
 # file reads. Cache the result and keep the existing clear hooks pointed at it.
-_builtin_code_cache = {}
+_builtin_code_cache: dict[type, str] = {}
 
 
 def get_english_char_name(char_cls_or_name):
@@ -180,10 +176,27 @@ def save_team_char_code(team, char_cls, code):
     return path
 
 
+def _invalid_json_constant(value):
+    raise ValueError(f"工坊队伍清单包含无效数字 {value}")
+
+
+def _write_manifest(path, manifest):
+    # 写入或替换失败时，保留已有队伍的清单和代码选择。
+    data = json.dumps(manifest, ensure_ascii=False, indent=4, allow_nan=False)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as out:
+        temporary = Path(out.name)
+    try:
+        temporary.write_text(data, encoding="utf-8")
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def read_team_manifest(team):
     path = get_custom_team_folder(team) / TEAM_MANIFEST_FILE
-    manifest = read_json_file(path, strict=True)
-    if manifest is None:
+    try:
+        manifest = json.loads(path.read_text(encoding="utf-8-sig"), parse_constant=_invalid_json_constant)
+    except FileNotFoundError:
         class_names = normalize_team(team)
         manifest = {
             "name": " ".join(get_english_char_name(name) for name in class_names),
@@ -192,6 +205,8 @@ def read_team_manifest(team):
             "author": "",
             "version": "1.0",
         }
+    if not isinstance(manifest, dict):
+        raise ValueError("工坊队伍清单必须是 JSON 对象")
     return manifest
 
 
@@ -199,7 +214,7 @@ def write_team_manifest(team, manifest):
     if not isinstance(manifest, dict):
         raise ValueError('工坊队伍清单必须是 JSON 对象（TEAM_MANIFEST_OBJECT_REQUIRED）')
     path = get_custom_team_folder(team) / TEAM_MANIFEST_FILE
-    write_json_file(path, manifest)
+    _write_manifest(path, manifest)
     return path
 
 
@@ -578,7 +593,7 @@ def import_custom_team(archive_info):
             (temp_folder / f"{class_name}{TEAM_IMPORT_SUFFIX}").write_text(code, encoding="utf-8")
         manifest = dict(archive_info["manifest"])
         manifest["code_mode"] = TEAM_CODE_MODE_IMPORT
-        write_json_file(temp_folder / TEAM_MANIFEST_FILE, manifest)
+        _write_manifest(temp_folder / TEAM_MANIFEST_FILE, manifest)
         backup = folder.with_name(folder.name + ".backup")
         if backup.exists():
             shutil.rmtree(backup)
@@ -613,64 +628,10 @@ def _validate_character_code(code, class_name, path):
     compile(tree, str(path), "exec")
 
 
-def get_custom_char_folder(create=False):
-    folder = Path(Config.config_folder) / CUSTOM_CHAR_FOLDER
-    if create:
-        folder.mkdir(parents=True, exist_ok=True)
-    return folder
-
-
-def get_custom_char_modes_file():
-    return get_custom_char_folder(create=True) / CUSTOM_CHAR_MODES_FILE
-
-
-def get_custom_char_file(char_cls_or_name):
-    class_name = _get_class_name(char_cls_or_name)
-    return get_custom_char_folder(create=True) / f"{class_name}.py"
-
-
 def _get_class_name(char_cls_or_name):
     if isinstance(char_cls_or_name, str):
         return char_cls_or_name
     return char_cls_or_name.__name__
-
-
-def load_custom_char_modes():
-    path = get_custom_char_modes_file()
-    data = read_json_file(path, strict=True)
-    return {} if data is None else data
-
-
-def save_custom_char_modes(modes):
-    if not isinstance(modes, dict):
-        raise ValueError('角色模式必须是 JSON 对象（CUSTOM_CHAR_MODES_OBJECT_REQUIRED）')
-    path = get_custom_char_modes_file()
-    write_json_file(path, modes)
-
-
-def is_custom_char_enabled(char_cls_or_name):
-    class_name = _get_class_name(char_cls_or_name)
-    return bool(load_custom_char_modes().get(class_name, {}).get("use_custom"))
-
-
-def set_custom_char_enabled(char_cls_or_name, enabled):
-    class_name = _get_class_name(char_cls_or_name)
-    modes = load_custom_char_modes()
-    modes.setdefault(class_name, {})["use_custom"] = bool(enabled)
-    save_custom_char_modes(modes)
-    clear_custom_char_cache(class_name)
-
-
-def has_custom_char_code(char_cls_or_name):
-    return get_custom_char_file(char_cls_or_name).exists()
-
-
-def remove_custom_char_code(char_cls_or_name):
-    path = get_custom_char_file(char_cls_or_name)
-    # 模式不可读或不可保存时保留源码，防止删除成功后才发现用户配置损坏。
-    set_custom_char_enabled(char_cls_or_name, False)
-    path.unlink(missing_ok=True)
-    return path
 
 
 def clear_builtin_code_cache():
@@ -689,80 +650,14 @@ def read_builtin_char_code(char_cls):
     return code
 
 
-def read_custom_or_builtin_char_code(char_cls):
-    path = get_custom_char_file(char_cls)
-    if path.exists():
-        return path.read_text(encoding="utf-8")
-    return read_builtin_char_code(char_cls)
-
-
-def save_custom_char_code(char_cls, code, use_custom=True):
-    path = get_custom_char_file(char_cls)
-    old_code = path.read_bytes() if path.exists() else None
-    # 先检查模式可读性；模式在最后原子提交，失败时不应再次重写未变更的原件。
-    is_custom_char_enabled(char_cls)
-    compile(code, str(path), "exec")
-    try:
-        path.write_text(code, encoding="utf-8")
-        clear_custom_char_cache(char_cls)
-        if use_custom:
-            _load_custom_char_class_from_file(char_cls, path)
-        set_custom_char_enabled(char_cls, use_custom)
-    except Exception:
-        if old_code is None:
-            path.unlink(missing_ok=True)
-        else:
-            path.write_bytes(old_code)
-        clear_custom_char_cache(char_cls)
-        raise
-    return path
-
-
-def clear_custom_char_cache(char_cls_or_name=None):
-    if char_cls_or_name is None:
-        _custom_class_cache.clear()
-    else:
-        _custom_class_cache.pop(_get_class_name(char_cls_or_name), None)
-    clear_builtin_code_cache()
-
-
-def load_custom_char_class(char_cls):
-    if not is_custom_char_enabled(char_cls):
-        return char_cls
-
-    path = get_custom_char_file(char_cls)
-    if not path.exists():
-        return char_cls
-
-    try:
-        return _load_custom_char_class_from_file(char_cls, path)
-    except Exception as e:
-        logger.error(f"load custom char class failed for {char_cls.__name__}: {e}")
-        clear_custom_char_cache(char_cls)
-        return char_cls
-
-
-def _load_custom_char_class_from_file(char_cls, path):
-    cache_key = char_cls.__name__
-    stat = path.stat()
-    cached = _custom_class_cache.get(cache_key)
-    if cached and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size:
-        return cached[2]
-
-    module_name = f"ok_ww_custom_char_{char_cls.__name__}_{stat.st_mtime_ns}"
-    custom_cls = _load_class_from_file(char_cls, path, module_name)
-
-    _custom_class_cache[cache_key] = (stat.st_mtime_ns, stat.st_size, custom_cls)
-    return custom_cls
-
-
 def _load_class_from_file(char_cls, path, module_name):
     spec = importlib.util.spec_from_file_location(module_name, path)
     if spec is None or spec.loader is None:
         raise RuntimeError(f"Cannot load custom char module: {path}")
 
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    # 队伍源码可在一次运行内多次修改；直接编译当前字节，避免同秒等长修改命中旧 pyc。
+    exec(compile(path.read_bytes(), str(path), "exec"), module.__dict__)
     custom_cls = getattr(module, char_cls.__name__, None)
     if custom_cls is None:
         raise RuntimeError(f"Custom code must define class {char_cls.__name__}")

@@ -68,7 +68,7 @@ TEAM_CODE_STATE_COLORS = {
 STATE_DOT_SIZE = 14
 STATE_DOT_CORE_SIZE = 8
 STATE_DOT_HALO_ALPHA = 60
-TEAM_CODE_STATE_ROLE = Qt.UserRole + 1
+TEAM_CODE_STATE_ROLE = Qt.ItemDataRole.UserRole + 1
 
 
 def _state_colors(state):
@@ -144,292 +144,7 @@ def team_state_tooltip(state):
 
 
 def translate_ui(message):
-    from ok import og
-    locale_str = ""
-    if og.app:
-        # Check current language/locale
-        if hasattr(og.app, "locale") and og.app.locale:
-            locale_str = og.app.locale.name() if hasattr(og.app.locale, "name") else str(og.app.locale)
-        elif hasattr(og.app, "config") and og.app.config:
-            locale_str = str(og.app.config.get("locale", "") or og.app.config.get("language", ""))
-
-        translated = og.app.tr(message)
-        if translated and translated != message:
-            return translated
-
-    # Fallback dictionaries for all officially supported locales in ok-ww:
-    # zh_CN (Simplified Chinese), zh_TW (Traditional Chinese), ja_JP (Japanese), ko_KR (Korean), es_ES (Spanish)
-    _locale_fallbacks = {
-        "zh_CN": {
-            "Search by team, character, author or description...": "搜索队伍、角色、作者或描述...",
-            "All Characters": "全部角色",
-            "Character:": "角色:",
-            "{count} configurations": "{count} 个配置",
-            "No shared code matches the search criteria.": "未找到符合搜索条件的配置。",
-            "Team Workshop": "队伍创意工坊",
-            "{team_name} - Team Workshop": "{team_name} - 队伍工坊",
-            "Configuration Details": "配置详情",
-            "Team": "队伍",
-            "Description": "描述",
-            "Author": "作者",
-            "Version": "版本",
-            "Modified": "修改时间",
-            "Action": "操作",
-            "Import": "导入",
-            "Close": "关闭",
-            "Switch to Built In Code": "切换为内置代码",
-            "Switch to Imported Code": "切换为导入代码",
-            "Switch Character Code": "切换角色代码",
-            "Switch the whole team to built in code?": "将整个队伍切换为内置代码？",
-            "Switch the whole team to imported code?": "将整个队伍切换为导入代码？",
-            "Switch": "切换",
-            "Switched to {target}.": "已切换为{target}。",
-            "Switched to {target} and reloaded for the matching team.": "已切换为{target}，并已为匹配的队伍重新加载。",
-            "built in code": "内置代码",
-            "imported code": "导入代码",
-            "Save and Switch": "保存并切换",
-            "Discard and Switch": "不保存并切换",
-            "Save the current character code changes before switching?": "切换前是否保存当前角色代码的更改？",
-            "Switch All to Built In Code": "切换全部队伍角色为内置代码",
-            "Switch All to Imported Code": "切换全部队伍角色为导入代码",
-            "Switch All Team Code": "切换所有队伍代码",
-            "Switch all teams to built in code?": "将所有队伍切换为内置代码？",
-            "Switch all teams to imported code?": "将所有队伍切换为导入代码？",
-            "No team has imported code to switch.": "没有已导入代码的队伍可切换。",
-            "Switched {count} teams to {target}.": "已将 {count} 个队伍切换为{target}。",
-            "Skipped {count} teams that never imported code.": "已跳过 {count} 个未导入代码的队伍。",
-            "Failed {count} teams.": "{count} 个队伍切换失败。",
-            "Switch every team between imported and built in code": "在所有队伍的导入代码与内置代码之间一键切换",
-            "Imported code is in effect": "生效代码：导入代码",
-            "Built in code is in effect": "生效代码：内置代码",
-            "Never imported code, skipped by Switch All": "未导入过代码，切换全部时会跳过",
-            "Reset this character to built in code for this team?": "将此角色在此队伍中重置为内置代码？",
-            "The whole team's current code is now its imported code.": "整个队伍的当前代码已成为导入代码。",
-            "Replace Imported Code": "替换导入代码",
-            "This team runs built in code. Saving makes the whole team's current code its imported code and replaces the imported code of: {names}": "该队伍当前使用内置代码。保存后，整个队伍的当前代码将成为导入代码，并替换以下角色的导入代码：{names}",
-            "The current code of {names} is neither the built in nor the imported code of this team and is lost when switching.": "{names} 的当前代码既不是该队伍的内置代码，也不是导入代码，切换后将丢失。",
-            "Keep as Imported Code and Switch": "保存为导入代码并切换",
-            "Skipped {count} teams whose current code is not kept as imported code, switch them one by one.": "已跳过 {count} 个当前代码未保存为导入代码的队伍，请逐个切换。",
-            "Partially Completed": "部分完成",
-        },
-        "zh_TW": {
-            "Search by team, character, author or description...": "搜尋隊伍、角色、作者或說明...",
-            "All Characters": "全部角色",
-            "Character:": "角色:",
-            "{count} configurations": "{count} 個設定",
-            "No shared code matches the search criteria.": "未找到符合搜尋條件的設定。",
-            "Team Workshop": "隊伍工作坊",
-            "{team_name} - Team Workshop": "{team_name} - 隊伍工作坊",
-            "Configuration Details": "設定詳情",
-            "Team": "隊伍",
-            "Description": "說明",
-            "Author": "作者",
-            "Version": "版本",
-            "Modified": "修改時間",
-            "Action": "操作",
-            "Import": "匯入",
-            "Close": "關閉",
-            "Switch to Built In Code": "切換為內建程式碼",
-            "Switch to Imported Code": "切換為匯入程式碼",
-            "Switch Character Code": "切換角色程式碼",
-            "Switch the whole team to built in code?": "將整個隊伍切換為內建程式碼？",
-            "Switch the whole team to imported code?": "將整個隊伍切換為匯入程式碼？",
-            "Switch": "切換",
-            "Switched to {target}.": "已切換為{target}。",
-            "Switched to {target} and reloaded for the matching team.": "已切換為{target}，並已為相符的隊伍重新載入。",
-            "built in code": "內建程式碼",
-            "imported code": "匯入程式碼",
-            "Save and Switch": "儲存並切換",
-            "Discard and Switch": "不儲存並切換",
-            "Save the current character code changes before switching?": "切換前是否儲存目前角色程式碼的變更？",
-            "Switch All to Built In Code": "切換全部隊伍角色為內建程式碼",
-            "Switch All to Imported Code": "切換全部隊伍角色為匯入程式碼",
-            "Switch All Team Code": "切換所有隊伍程式碼",
-            "Switch all teams to built in code?": "將所有隊伍切換為內建程式碼？",
-            "Switch all teams to imported code?": "將所有隊伍切換為匯入程式碼？",
-            "No team has imported code to switch.": "沒有已匯入程式碼的隊伍可切換。",
-            "Switched {count} teams to {target}.": "已將 {count} 個隊伍切換為{target}。",
-            "Skipped {count} teams that never imported code.": "已跳過 {count} 個未匯入程式碼的隊伍。",
-            "Failed {count} teams.": "{count} 個隊伍切換失敗。",
-            "Switch every team between imported and built in code": "在所有隊伍的匯入程式碼與內建程式碼之間一鍵切換",
-            "Imported code is in effect": "生效程式碼：匯入程式碼",
-            "Built in code is in effect": "生效程式碼：內建程式碼",
-            "Never imported code, skipped by Switch All": "未匯入過程式碼，切換全部時會跳過",
-            "Reset this character to built in code for this team?": "將此角色在此隊伍中重設為內建程式碼？",
-            "The whole team's current code is now its imported code.": "整個隊伍的目前程式碼已成為匯入程式碼。",
-            "Replace Imported Code": "取代匯入程式碼",
-            "This team runs built in code. Saving makes the whole team's current code its imported code and replaces the imported code of: {names}": "該隊伍目前使用內建程式碼。儲存後，整個隊伍的目前程式碼將成為匯入程式碼，並取代以下角色的匯入程式碼：{names}",
-            "The current code of {names} is neither the built in nor the imported code of this team and is lost when switching.": "{names} 的目前程式碼既不是該隊伍的內建程式碼，也不是匯入程式碼，切換後將遺失。",
-            "Keep as Imported Code and Switch": "儲存為匯入程式碼並切換",
-            "Skipped {count} teams whose current code is not kept as imported code, switch them one by one.": "已跳過 {count} 個目前程式碼未儲存為匯入程式碼的隊伍，請逐一切換。",
-            "Partially Completed": "部分完成",
-        },
-        "ja_JP": {
-            "Search by team, character, author or description...": "チーム、キャラクター、作者、説明を検索...",
-            "All Characters": "すべてのキャラクター",
-            "Character:": "キャラクター:",
-            "{count} configurations": "{count} 件の構成",
-            "No shared code matches the search criteria.": "検索条件に一致する共有コードが見つかりません。",
-            "Team Workshop": "チームワークショップ",
-            "{team_name} - Team Workshop": "{team_name} - チームワークショップ",
-            "Configuration Details": "構成の詳細",
-            "Team": "チーム",
-            "Description": "説明",
-            "Author": "作者",
-            "Version": "バージョン",
-            "Modified": "更新日時",
-            "Action": "操作",
-            "Import": "インポート",
-            "Close": "閉じる",
-            "Switch to Built In Code": "組み込みコードに切り替え",
-            "Switch to Imported Code": "インポートしたコードに切り替え",
-            "Switch Character Code": "キャラクターコードの切り替え",
-            "Switch the whole team to built in code?": "チーム全体を組み込みコードに切り替えますか？",
-            "Switch the whole team to imported code?": "チーム全体をインポートしたコードに切り替えますか？",
-            "Switch": "切り替え",
-            "Switched to {target}.": "{target}に切り替えました。",
-            "Switched to {target} and reloaded for the matching team.": "{target}に切り替え、該当チーム向けに再読み込みしました。",
-            "built in code": "組み込みコード",
-            "imported code": "インポートしたコード",
-            "Save and Switch": "保存して切り替え",
-            "Discard and Switch": "保存せずに切り替え",
-            "Save the current character code changes before switching?": "切り替える前に現在のキャラクターコードの変更を保存しますか？",
-            "Switch All to Built In Code": "すべてを組み込みコードに切り替え",
-            "Switch All to Imported Code": "すべてをインポートしたコードに切り替え",
-            "Switch All Team Code": "すべてのチームのコードを切り替え",
-            "Switch all teams to built in code?": "すべてのチームを組み込みコードに切り替えますか？",
-            "Switch all teams to imported code?": "すべてのチームをインポートしたコードに切り替えますか？",
-            "No team has imported code to switch.": "インポートしたコードを持つチームがありません。",
-            "Switched {count} teams to {target}.": "{count} 個のチームを{target}に切り替えました。",
-            "Skipped {count} teams that never imported code.": "コードをインポートしていない {count} 個のチームをスキップしました。",
-            "Failed {count} teams.": "{count} 個のチームの切り替えに失敗しました。",
-            "Switch every team between imported and built in code": "すべてのチームのインポートコードと組み込みコードを一括で切り替えます",
-            "Imported code is in effect": "有効なコード：インポートしたコード",
-            "Built in code is in effect": "有効なコード：組み込みコード",
-            "Never imported code, skipped by Switch All": "コードをインポートしていないため、一括切り替えではスキップされます",
-            "Reset this character to built in code for this team?": "このキャラクターをこのチームの内蔵コードにリセットしますか？",
-            "The whole team's current code is now its imported code.": "チーム全体の現在のコードがインポートしたコードになりました。",
-            "Replace Imported Code": "インポートしたコードを置き換え",
-            "This team runs built in code. Saving makes the whole team's current code its imported code and replaces the imported code of: {names}": "このチームは組み込みコードで動作しています。保存すると、チーム全体の現在のコードがインポートしたコードになり、次のキャラクターのインポートしたコードが置き換えられます：{names}",
-            "The current code of {names} is neither the built in nor the imported code of this team and is lost when switching.": "{names} の現在のコードは、このチームの組み込みコードでもインポートしたコードでもないため、切り替えると失われます。",
-            "Keep as Imported Code and Switch": "インポートしたコードとして保存して切り替え",
-            "Skipped {count} teams whose current code is not kept as imported code, switch them one by one.": "現在のコードがインポートしたコードとして保存されていない {count} 個のチームをスキップしました。個別に切り替えてください。",
-            "Partially Completed": "一部完了",
-        },
-        "ko_KR": {
-            "Search by team, character, author or description...": "파티, 캐릭터, 제작자 또는 설명 검색...",
-            "All Characters": "모든 캐릭터",
-            "Character:": "캐릭터:",
-            "{count} configurations": "{count}개 구성",
-            "No shared code matches the search criteria.": "검색 조건과 일치하는 공유 코드가 없습니다.",
-            "Team Workshop": "파티 창작마당",
-            "{team_name} - Team Workshop": "{team_name} - 파티 창작마당",
-            "Configuration Details": "구성 상세 정보",
-            "Team": "파티",
-            "Description": "설명",
-            "Author": "제작자",
-            "Version": "버전",
-            "Modified": "수정일",
-            "Action": "동작",
-            "Import": "가져오기",
-            "Close": "닫기",
-            "Switch to Built In Code": "내장 코드로 전환",
-            "Switch to Imported Code": "가져온 코드로 전환",
-            "Switch Character Code": "캐릭터 코드 전환",
-            "Switch the whole team to built in code?": "파티 전체를 내장 코드로 전환하시겠습니까?",
-            "Switch the whole team to imported code?": "파티 전체를 가져온 코드로 전환하시겠습니까?",
-            "Switch": "전환",
-            "Switched to {target}.": "{target}(으)로 전환했습니다.",
-            "Switched to {target} and reloaded for the matching team.": "{target}(으)로 전환하고 해당 파티에 다시 불러왔습니다.",
-            "built in code": "내장 코드",
-            "imported code": "가져온 코드",
-            "Save and Switch": "저장 후 전환",
-            "Discard and Switch": "저장하지 않고 전환",
-            "Save the current character code changes before switching?": "전환하기 전에 현재 캐릭터 코드 변경 사항을 저장하시겠습니까?",
-            "Switch All to Built In Code": "모두 내장 코드로 전환",
-            "Switch All to Imported Code": "모두 가져온 코드로 전환",
-            "Switch All Team Code": "모든 팀 코드 전환",
-            "Switch all teams to built in code?": "모든 팀을 내장 코드로 전환하시겠습니까?",
-            "Switch all teams to imported code?": "모든 팀을 가져온 코드로 전환하시겠습니까?",
-            "No team has imported code to switch.": "가져온 코드가 있는 팀이 없습니다.",
-            "Switched {count} teams to {target}.": "{count}개 팀을 {target}(으)로 전환했습니다.",
-            "Skipped {count} teams that never imported code.": "코드를 가져오지 않은 {count}개 팀을 건너뛰었습니다.",
-            "Failed {count} teams.": "{count}개 팀 전환에 실패했습니다.",
-            "Switch every team between imported and built in code": "모든 팀의 가져온 코드와 내장 코드를 한 번에 전환합니다",
-            "Imported code is in effect": "적용 중인 코드: 가져온 코드",
-            "Built in code is in effect": "적용 중인 코드: 내장 코드",
-            "Never imported code, skipped by Switch All": "코드를 가져온 적이 없어 전체 전환에서 건너뜁니다",
-            "Reset this character to built in code for this team?": "이 캐릭터를 이 파티의 내장 코드로 초기화할까요?",
-            "The whole team's current code is now its imported code.": "팀 전체의 현재 코드가 가져온 코드가 되었습니다.",
-            "Replace Imported Code": "가져온 코드 교체",
-            "This team runs built in code. Saving makes the whole team's current code its imported code and replaces the imported code of: {names}": "이 팀은 내장 코드를 사용 중입니다. 저장하면 팀 전체의 현재 코드가 가져온 코드가 되며, 다음 캐릭터의 가져온 코드를 교체합니다: {names}",
-            "The current code of {names} is neither the built in nor the imported code of this team and is lost when switching.": "{names}의 현재 코드는 이 팀의 내장 코드도 가져온 코드도 아니므로 전환하면 사라집니다.",
-            "Keep as Imported Code and Switch": "가져온 코드로 저장 후 전환",
-            "Skipped {count} teams whose current code is not kept as imported code, switch them one by one.": "현재 코드가 가져온 코드로 저장되지 않은 {count}개 팀을 건너뛰었습니다. 하나씩 전환하세요.",
-            "Partially Completed": "일부 완료",
-        },
-        "es_ES": {
-            "Search by team, character, author or description...": "Buscar por equipo, personaje, autor o descripción...",
-            "All Characters": "Todos los personajes",
-            "Character:": "Personaje:",
-            "{count} configurations": "{count} configuraciones",
-            "No shared code matches the search criteria.": "No se encontraron códigos compartidos que coincidan.",
-            "Team Workshop": "Taller de equipos",
-            "{team_name} - Team Workshop": "{team_name} - Taller de equipos",
-            "Configuration Details": "Detalles de configuración",
-            "Team": "Equipo",
-            "Description": "Descripción",
-            "Author": "Autor",
-            "Version": "Versión",
-            "Modified": "Modificado",
-            "Action": "Acción",
-            "Import": "Importar",
-            "Close": "Cerrar",
-            "Switch to Built In Code": "Cambiar a código integrado",
-            "Switch to Imported Code": "Cambiar a código importado",
-            "Switch Character Code": "Cambiar código del personaje",
-            "Switch the whole team to built in code?": "¿Cambiar todo el equipo al código integrado?",
-            "Switch the whole team to imported code?": "¿Cambiar todo el equipo al código importado?",
-            "Switch": "Cambiar",
-            "Switched to {target}.": "Cambiado a {target}.",
-            "Switched to {target} and reloaded for the matching team.": "Cambiado a {target} y recargado para el equipo correspondiente.",
-            "built in code": "código integrado",
-            "imported code": "código importado",
-            "Save and Switch": "Guardar y cambiar",
-            "Discard and Switch": "Descartar y cambiar",
-            "Save the current character code changes before switching?": "¿Guardar los cambios del código del personaje actual antes de cambiar?",
-            "Switch All to Built In Code": "Cambiar todo a código integrado",
-            "Switch All to Imported Code": "Cambiar todo a código importado",
-            "Switch All Team Code": "Cambiar el código de todos los equipos",
-            "Switch all teams to built in code?": "¿Cambiar todos los equipos a código integrado?",
-            "Switch all teams to imported code?": "¿Cambiar todos los equipos a código importado?",
-            "No team has imported code to switch.": "No hay equipos con código importado para cambiar.",
-            "Switched {count} teams to {target}.": "Se cambiaron {count} equipos a {target}.",
-            "Skipped {count} teams that never imported code.": "Se omitieron {count} equipos que nunca importaron código.",
-            "Failed {count} teams.": "{count} equipos no se pudieron cambiar.",
-            "Switch every team between imported and built in code": "Cambia todos los equipos entre código importado y código integrado",
-            "Imported code is in effect": "Código en vigor: importado",
-            "Built in code is in effect": "Código en vigor: integrado",
-            "Never imported code, skipped by Switch All": "Nunca importó código; el cambio global lo omitirá",
-            "Reset this character to built in code for this team?": "¿Restablecer este personaje al código integrado en este equipo?",
-            "The whole team's current code is now its imported code.": "El código actual de todo el equipo es ahora su código importado.",
-            "Replace Imported Code": "Reemplazar código importado",
-            "This team runs built in code. Saving makes the whole team's current code its imported code and replaces the imported code of: {names}": "Este equipo usa el código integrado. Al guardar, el código actual de todo el equipo pasa a ser su código importado y reemplaza el código importado de: {names}",
-            "The current code of {names} is neither the built in nor the imported code of this team and is lost when switching.": "El código actual de {names} no es ni el código integrado ni el importado de este equipo y se perderá al cambiar.",
-            "Keep as Imported Code and Switch": "Guardar como código importado y cambiar",
-            "Skipped {count} teams whose current code is not kept as imported code, switch them one by one.": "Se omitieron {count} equipos cuyo código actual no está guardado como código importado; cámbialos uno por uno.",
-            "Partially Completed": "Completado parcialmente",
-        },
-    }
-
-    # Match locale prefix/exact match
-    for loc_key, d in _locale_fallbacks.items():
-        if locale_str == loc_key or (locale_str and loc_key.startswith(locale_str[:2])):
-            if message in d:
-                return d[message]
-
-    # Default to English (source text)
-    return message
+    return (og.app.tr(message) or message) if og.app else message
 
 
 def confirmation_dialog(title, content, parent):
@@ -807,7 +522,7 @@ class WorkshopDialog(TranslatedDialog):
                 raw_team = str(code.get("team", "")).lower()
                 display_team = self._team_display_text(code).lower()
                 member_names = " ".join(str(m).lower() for m in code.get("members", []))
-                
+
                 search_target = f"{name} {author} {description} {raw_team} {display_team} {member_names}"
                 if query not in search_target:
                     continue
@@ -874,7 +589,7 @@ class WorkshopDialog(TranslatedDialog):
             dialog.add_field(self.tr("Author"), code.get("author", ""))
             dialog.add_field(self.tr("Version"), code.get("version", ""))
             dialog.add_field(self.tr("Modified"), format_workshop_local_time(code))
-            
+
             desc_label = QLabel(self.tr("Description"), dialog.panel)
             desc_edit = QTextEdit(dialog.panel)
             desc_edit.setPlainText(code.get("description", ""))
@@ -908,7 +623,6 @@ class CharacterCodeTab(CustomTab):
         self.char_label_by_cls = self._char_labels()
         self.char_feature_index = self._load_char_feature_index()
         self.char_feature_images = {}
-        self.char_source_pixmaps = {}
         self.show_char_feature_image = False
 
         splitter = QSplitter(Qt.Horizontal, self.view)
@@ -1069,7 +783,7 @@ class CharacterCodeTab(CustomTab):
             display_team = sorted(team, key=lambda name: get_english_char_name(name).casefold())
             label = ", ".join(self.tr(get_english_char_name(name)) for name in display_team)
             item = QListWidgetItem(label)
-            item.setData(Qt.UserRole, list(team))
+            item.setData(Qt.ItemDataRole.UserRole, list(team))
             self._mark_team_state(item, states[team])
             self.team_list.addItem(item)
             if team == selected_team:
@@ -1125,7 +839,7 @@ class CharacterCodeTab(CustomTab):
         item = self.team_list.item(row)
         if item is None:
             return
-        team = normalize_team(item.data(Qt.UserRole))
+        team = normalize_team(item.data(Qt.ItemDataRole.UserRole))
         # A list rebuild re-selects the same team, which must not jump back to the first member.
         member_index = max(self.current_member_index, 0) if team == self.current_team else 0
         self.current_team = team
@@ -1753,43 +1467,20 @@ class CharacterCodeTab(CustomTab):
         if pixmap is not None and not pixmap.isNull():
             self.char_image_label.setPixmap(pixmap)
 
-    def _load_char_feature_index(self):
-        feature_index = {}
-        coco_path = Path("assets") / "coco_annotations.json"
-        if not coco_path.exists():
-            return feature_index
-        try:
-            data = json.loads(coco_path.read_text(encoding="utf-8"))
-            image_by_id = {image["id"]: image["file_name"] for image in data.get("images", [])}
-            category_by_id = {category["id"]: category["name"] for category in data.get("categories", [])}
-            for annotation in data.get("annotations", []):
-                name = category_by_id.get(annotation.get("category_id"))
-                image_name = image_by_id.get(annotation.get("image_id"))
-                bbox = annotation.get("bbox", [])
-                if name and image_name and len(bbox) == 4:
-                    feature_index[name] = (coco_path.parent / image_name, tuple(round(value) for value in bbox))
-        except Exception as e:
-            self.logger.error(f"load char feature image index failed: {e}")
-        return feature_index
+    @staticmethod
+    def _load_char_feature_index():
+        # 发行包只带拆分模板，文件名最后三段是分辨率和两个坐标。
+        template_dir = Path(__file__).resolve().parents[2] / "assets" / "templates"
+        return {path.stem.rsplit("_", 3)[0]: path for path in sorted(template_dir.glob("char_*.png"))}
 
     def _get_char_feature_image(self, label_name):
-        if not label_name:
+        path = self.char_feature_index.get(label_name)
+        if path is None:
             return None
-        if label_name in self.char_feature_images:
-            return self.char_feature_images[label_name]
-        image_info = self.char_feature_index.get(label_name)
-        if not image_info:
-            return None
-        image_path, (x, y, width, height) = image_info
-        pixmap = self.char_source_pixmaps.get(image_path)
-        if pixmap is None:
-            pixmap = QPixmap(str(image_path))
-            self.char_source_pixmaps[image_path] = pixmap
-        if pixmap.isNull():
-            return None
-        image = pixmap.copy(x, y, width, height).scaled(48, 48, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-        self.char_feature_images[label_name] = image
-        return image
+        if label_name not in self.char_feature_images:
+            self.char_feature_images[label_name] = QPixmap(str(path)).scaled(
+                48, 48, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        return self.char_feature_images[label_name]
 
     @staticmethod
     def _label_name(label):

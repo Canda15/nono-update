@@ -1,19 +1,12 @@
 import itertools
+import sys
 import threading
 import time
-import weakref
 from concurrent.futures import Future
-from contextlib import contextmanager
-
-from ok.device.interaction_methods.foreground_input import (
-    ForegroundInputError, ForegroundInputInterrupted, release_shared_foreground_input,
-)
-from ok.device.interaction_methods.nono import NonoInteraction
-from ok.device.interaction_methods.post_message_test import PostMessageTestInteraction
 
 from ok.core.events import communicate
 from ok.core.notifications import alert_info
-from ok.task.exceptions import FinishedException, TaskDisabledException, WaitFailedException, CaptureException, CaptureBusyException, \
+from ok.task.exceptions import FinishedException, TaskDisabledException, WaitFailedException, CaptureException, \
     HotkeyConfigException, ExecutorBusyException
 from ok.util.GlobalConfig import basic_options
 from ok.util.logger import Logger, config_logger
@@ -25,6 +18,19 @@ logger = Logger.get_logger(__name__)
 # How long next_frame() waits for another caller to finish its capture request.
 NEXT_FRAME_BUSY_WAIT = 0.1
 
+# Error screenshots go to <screenshots>/error/ so they are easy to find.
+ERROR_SCREENSHOT_FOLDER = 'error'
+
+
+def error_screenshot_name(task, error):
+    """Name the screenshot saved when ``task`` stops with ``error``.
+
+    Uses the task class name instead of the display name, which may be
+    translated or start with an emoji, so the file stays ASCII and
+    searchable, e.g. ``error/error_DailyTask_CannotFindException``.
+    """
+    return f'{ERROR_SCREENSHOT_FOLDER}/error_{type(task).__name__}_{type(error).__name__}'
+
 
 class ExecutorJob:
     """A callable that runs once on the executor thread, outside the task queue.
@@ -35,8 +41,7 @@ class ExecutorJob:
     """
     _ids = itertools.count(1)
 
-    def __init__(self, executor, fn, name=None, owner=None, capture=None, interaction=None, ignore_pause=True,
-                 defer_while_unfocused=False):
+    def __init__(self, executor, fn, name=None, owner=None, capture=None, interaction=None, ignore_pause=True):
         self.id = next(self._ids)
         self.executor = executor
         self.fn = fn
@@ -45,7 +50,6 @@ class ExecutorJob:
         self.capture = capture
         self.interaction = interaction
         self.ignore_pause = ignore_pause
-        self.defer_while_unfocused = defer_while_unfocused
         self.future = Future()
         self._cancel_requested = threading.Event()
 
@@ -100,20 +104,12 @@ class TaskExecutor:
                  ocr_lib=None,
                  config_folder=None, debug=False, global_config=None, ocr_target_height=0, config=None):
         self._frame = None
+        # Unlike _frame this survives reset_scene(); used for error screenshots.
+        self._last_frame = None
         device_manager.executor = self
         self.pause_start = time.time()
         self.pause_end_time = time.time()
         self._last_frame_time = 0
-        self._frame_target_generation = None
-        self._foreground_waiting = False
-        self._focus_wait_started = None
-        self._focus_wait_total = 0.0
-        self._needs_foreground_frame = False
-        self._notify_foreground_resume = False
-        self._start_prepare_lock = threading.RLock()
-        self._preparing_start = False
-        self._queued_start_requests = {}
-        self._prepared_start_requests = weakref.WeakKeyDictionary()
         self._snapshot_enabled = False
         self._frame_snapshot = None
         self.paused = True
@@ -136,7 +132,6 @@ class TaskExecutor:
         if self.config.get('ocr') and not self.config.get('ocr').get('default', False):
             self.config['ocr']['default'] = self.config.get('ocr')
         self.current_task = None
-        self._task_context_stack = []
         self.config_folder = config_folder or "config"
         self.trigger_task_index = -1
         self.basic_options = global_config.get_config(basic_options)
@@ -299,17 +294,15 @@ class TaskExecutor:
     def check_frame_and_resolution(self, supported_ratio, min_size, time_out=8.0, frame=None):
         if supported_ratio is None or min_size is None:
             return True, '0x0'
-        logger.info('start check_frame_and_resolution')
+        logger.info(f'start check_frame_and_resolution')
+        self.device_manager.update_resolution_for_hwnd()
+        start = time.time()
+        while frame is None and (time.time() - start) < time_out:
+            frame = self.method.get_frame()
+            time.sleep(0.1)
         if frame is None:
-            self.device_manager.update_resolution_for_hwnd()
-            start = time.time()
-            while frame is None and (time.time() - start) < time_out:
-                frame = self.method.get_frame()
-                time.sleep(0.1)
-            if frame is None:
-                logger.error(f'check_frame_and_resolution failed can not get frame after {time_out} {time.time() - start}')
-                return False, '0x0'
-        # 显式开始已完成有界首帧，直接验证该帧，避免诊断重新等待截图或挪动窗口。
+            logger.error(f'check_frame_and_resolution failed can not get frame after {time_out} {time.time() - start}')
+            return False, '0x0'
         height, width = frame.shape[:2]
         actual_ratio = 0
         if height == 0:
@@ -336,330 +329,41 @@ class TaskExecutor:
         return (self.method is not None and self.method.connected()
                 and self.interaction is not None and self.interaction.should_capture())
 
-    def release_inputs(self, raise_on_error=False):
-        """生命周期清理先释放真实持有状态，不经过任务检查或截图。"""
-        errors = []
-        interactions = (self.interaction, self.device_manager.interaction)
-        for interaction in dict.fromkeys(item for item in interactions if item is not None):
-            try:
-                interaction.release_all()
-            except Exception as error:
-                logger.error(f'输入清理失败：{error}')
-                errors.append(error)
-        try:
-            release_shared_foreground_input()
-        except ForegroundInputError as error:
-            logger.error(f'共享输入仍有待释放状态：{error}')
-            errors.append(error)
-        if raise_on_error and errors:
-            raise ForegroundInputError('本程序持有输入未全部清理，禁止开始下一步操作') from errors[0]
-        return not errors
-
-    def check_input_cancelled(self, allow_pause=False):
-        """输入监测线程也可调用；只读取取消状态，不等待、不抓帧。"""
-        if self.exit_event.is_set():
-            raise TaskDisabledException()
-        job = self.current_job
-        if job is not None and job.cancel_requested:
-            raise TaskDisabledException()
-        task = self.current_task
-        if task is not None and not task._enabled:
-            raise TaskDisabledException()
-        if (task is not None and self._exclusive_owner is not None
-                and (job is None or job.owner != self._exclusive_owner)):
-            raise TaskDisabledException()
-        # 观察器不在执行器线程；MCP/通知作业的 ignore_pause 仍适用于它持有的输入。
-        paused = self.paused and not self.debug_mode and not (job is not None and job.ignore_pause)
-        if not allow_pause and (paused or task is not None and task.paused
-                                or getattr(self, '_preparing_start', False)):
-            raise ForegroundInputInterrupted('任务已暂停，持有输入已清理')
-
-    @property
-    def is_background_input(self):
-        return isinstance(self.interaction, PostMessageTestInteraction)
-
-    @property
-    def foreground_waiting(self):
-        interaction = self.interaction
-        scheduled = self.current_task is not None or any(task.enabled for task in self.get_all_tasks())
-        if not isinstance(interaction, (NonoInteraction, PostMessageTestInteraction)):
-            return False
-        try:
-            ready = interaction.should_capture()
-        except ForegroundInputError:
-            # 界面状态查询不能吞掉执行器的失败处理，也不应把异常抛进 Qt 定时回调。
-            ready = False
-        return ((not ready or getattr(self, '_foreground_waiting', False))
-                and (getattr(self, '_foreground_waiting', False) or not self.paused and scheduled))
-
-    @property
-    def focus_wait_seconds(self):
-        elapsed = getattr(self, '_focus_wait_total', 0.0)
-        started = getattr(self, '_focus_wait_started', None)
-        return elapsed + (time.monotonic() - started if started is not None else 0)
-
-    def business_time(self):
-        """识别与重试的单调时钟；普通失焦等待不消耗业务预算。"""
-        return time.monotonic() - self.focus_wait_seconds
-
-    def _foreground_ready(self):
-        interaction = self.interaction
-        if (getattr(self, '_preparing_start', False)
-                and getattr(self, '_start_prepare_thread', None) != threading.get_ident()):
-            return False
-        guarded = isinstance(interaction, (NonoInteraction, PostMessageTestInteraction))
-        ready = not guarded or interaction.should_capture()
-        if isinstance(interaction, PostMessageTestInteraction):
-            ready = ready and self.method is not None and self.method.connected()
-        if not ready:
-            if not getattr(self, '_foreground_waiting', False):
-                self._foreground_waiting = True
-                self._focus_wait_started = time.monotonic()
-                self.release_inputs(raise_on_error=True)
-                self.reset_scene(check_enabled=False)
-                logger.info('目标窗口暂不可用，已释放输入并等待恢复' if isinstance(interaction, PostMessageTestInteraction)
-                            else '目标失焦，已释放输入并等待真实前台')
-            return False
-        resumed = getattr(self, '_foreground_waiting', False)
-        if resumed and not isinstance(interaction, PostMessageTestInteraction):
-            self._focus_wait_total = getattr(self, '_focus_wait_total', 0.0) + time.monotonic() - self._focus_wait_started
-            self._focus_wait_started = None
-            self._foreground_waiting = False
-        if guarded and (resumed or interaction.needs_refresh):
-            if not interaction.refresh_target(force=True):
-                return False
-            self.reset_scene(check_enabled=False)
-            self._needs_foreground_frame = True
-            self._notify_foreground_resume = resumed or self.current_task is not None
-        return True
-
-    def _capture_generation(self):
-        interaction = self.interaction
-        generation = interaction.target_generation if isinstance(interaction, (NonoInteraction, PostMessageTestInteraction)) else None
-        return id(self.method), generation
-
-    @contextmanager
-    def task_context(self, task):
-        """嵌套执行保持调度所有权，但恢复必须通知真实运行的内层任务。"""
-        stack = getattr(self, '_task_context_stack', None)
-        if stack is None:
-            stack = self._task_context_stack = []
-        stack.append(task)
-        try:
-            yield
-        finally:
-            stack.pop()
-
-    def _notify_tasks_resumed(self):
-        tasks = [self.current_task, *getattr(self, '_task_context_stack', [])]
-        interrupted = None
-        for task in dict.fromkeys(task for task in tasks if task is not None):
-            try:
-                task.on_foreground_resume()
-            except ForegroundInputInterrupted as error:
-                # 一个轮转要求退出时仍先清其它活跃实例，避免留下旧角色引用。
-                interrupted = error
-        if interrupted is not None:
-            raise interrupted
-
-    def prepare_foreground(self, request_focus=False, time_out=5, cancel_check=None):
-        """高层显式准备：绑定完成、真实前台、更新目标并清除旧帧。"""
-        deadline = time.monotonic() + max(0, time_out)
-        check = cancel_check or (lambda: self.check_input_cancelled(allow_pause=True))
-        wait = getattr(self.device_manager, 'wait_for_binding', None)
-        if callable(wait):
-            wait(time_out=time_out, cancel_check=check)
-        if check():
-            raise TaskDisabledException()
-        interaction = self.interaction
-        if isinstance(interaction, NonoInteraction):
-            remaining = max(0, deadline - time.monotonic())
-            if not interaction.prepare_foreground(request_focus=request_focus, time_out=remaining, cancel_check=check):
-                return False
-        elif isinstance(interaction, PostMessageTestInteraction):
-            # 通知返回和内部恢复调用旧入口时只能刷新，不能产生外部激活机会。
-            if not interaction.refresh_target(force=True):
-                return False
-        elif interaction is None:
-            return False
-        elif request_focus:
-            interaction.on_run()
-        self.reset_scene(check_enabled=False)
-        self._frame_target_generation = None
-        self._needs_foreground_frame = True
-        return True
-
-    def prepare_start(self, request, *, time_out=5, cancel_check=None):
-        """外部开始的唯一准备边界；业务暂停期间直接获取有界首帧。"""
-        deadline = time.monotonic() + max(0, time_out)
-        check = cancel_check or (lambda: self.check_input_cancelled(allow_pause=True))
-
-        def check_request():
-            if self.exit_event.is_set() or getattr(request, 'cancelled', False) or check():
-                raise TaskDisabledException()
-
-        lock = getattr(self, '_start_prepare_lock', None)
-        if lock is None:
-            lock = self._start_prepare_lock = threading.RLock()
-        while not lock.acquire(timeout=min(0.05, max(0, deadline - time.monotonic()))):
-            check_request()
-            if time.monotonic() >= deadline:
-                raise TimeoutError('等待开始准备超时')
-        try:
-            self._preparing_start = True
-            self._start_prepare_thread = threading.get_ident()
-            self._wake_executor()
-            check_request()
-            self.release_inputs(raise_on_error=True)
-            wait = getattr(self.device_manager, 'wait_for_binding', None)
-            if callable(wait):
-                wait(time_out=max(0, deadline - time.monotonic()), cancel_check=check_request)
-            check_request()
-            interaction = self.interaction
-            if interaction is None or self.method is None:
-                raise CaptureException('尚未连接游戏，请先手动打开游戏')
-            prepared = getattr(self, '_prepared_start_requests', None)
-            if prepared is None:
-                prepared = self._prepared_start_requests = weakref.WeakKeyDictionary()
-            if prepared.get(request) is not interaction:
-                mode = ('post_message_test' if isinstance(interaction, PostMessageTestInteraction)
-                        else 'nono' if isinstance(interaction, NonoInteraction) else type(interaction).__name__)
-                logger.info(f'准备开始请求：{request.request_id}，来源：{request.source}，输入方式：{mode}')
-                if isinstance(interaction, PostMessageTestInteraction):
-                    interaction.prepare_start(request, cancel_check=check_request)
-                elif isinstance(interaction, NonoInteraction):
-                    if not interaction.prepare_foreground(request_focus=True,
-                            time_out=max(0, deadline - time.monotonic()), cancel_check=check_request):
-                        raise TimeoutError('无法取得游戏前台，请手动切回游戏后重新开始')
-                else:
-                    interaction.on_run()
-                # 抓帧失败也不重复进行同一请求的模式准备，后台额度由请求本身再保证一次。
-                prepared[request] = interaction
-            self.reset_scene(check_enabled=False)
-            self._frame_target_generation = None
-            self._needs_foreground_frame = True
-            self._notify_foreground_resume = self.current_task is not None
-            while True:
-                check_request()
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError('开始准备未取得游戏新画面，请恢复游戏窗口后重新开始')
-                if self.interaction is not interaction:
-                    raise ForegroundInputError('开始准备期间输入方式或目标已改变，请重新开始')
-                if self._foreground_ready() and self.can_capture():
-                    generation = self._capture_generation()
-                    # WGC 的 busy_wait 仅约束锁；probe 才把等待新帧也纳入调用方期限。
-                    probe = getattr(self.method, 'get_frame_for_probe', None)
-                    try:
-                        frame = (probe(min(NEXT_FRAME_BUSY_WAIT, remaining)) if callable(probe)
-                                 else self.method.get_frame(busy_wait=min(NEXT_FRAME_BUSY_WAIT, remaining)))
-                    except CaptureBusyException:
-                        frame = None
-                    check_request()
-                    if (frame is not None and self.interaction is interaction
-                            and generation == self._capture_generation() and interaction.should_capture()):
-                        if frame.shape[-1] == 4:
-                            frame = frame[:, :, :3]
-                        self._publish_frame(frame, generation)
-                        return True
-                self._wait_for_activity(min(0.05, max(0, deadline - time.monotonic())))
-        except BaseException as error:
-            # 模式已激活但首帧未完成也属于失败请求；旧额度不能变成隐式输入授权。
-            request.cancel()
-            prepared = getattr(self, '_prepared_start_requests', {})
-            prepared.pop(request, None)
-            self.release_inputs()
-            self.reset_scene(check_enabled=False)
-            if isinstance(error, ForegroundInputInterrupted):
-                # 开始失败需要新的外部请求，不能落入普通任务的自动安全恢复分支。
-                raise ForegroundInputError(f'开始准备未完成，请恢复游戏窗口后重新开始：{error}') from error
-            raise
-        finally:
-            self._preparing_start = False
-            self._start_prepare_thread = None
-            lock.release()
-            self._wake_executor()
-
-    def _publish_frame(self, frame, generation):
-        """准备与普通取帧共用发布顺序，恢复回调只能看到新代次画面。"""
-        height, width = frame.shape[:2]
-        if height <= 0 or width <= 0:
-            raise CaptureException('截图尺寸无效')
-        self._frame = frame
-        self._frame_target_generation = generation
-        self._last_frame_time = time.time()
-        self._needs_foreground_frame = False
-        if isinstance(self.interaction, PostMessageTestInteraction) and getattr(self, '_foreground_waiting', False):
-            self._focus_wait_total = getattr(self, '_focus_wait_total', 0.0) + time.monotonic() - self._focus_wait_started
-            self._focus_wait_started = None
-            self._foreground_waiting = False
-        if getattr(self, '_snapshot_enabled', False):
-            with self.lock:
-                self._frame_snapshot = (frame.copy(), self._last_frame_time)
-        if self.blur_overlay_processor:
-            self.blur_overlay_processor.next_frame(frame)
-        if getattr(self, '_notify_foreground_resume', False) and self.current_task is not None:
-            if self.is_executor_thread():
-                self._notify_foreground_resume = False
-                self._notify_tasks_resumed()
-            else:
-                # 人工恢复在启动线程准备；任务的恢复异常必须在原执行栈抛出才能退出旧轮转。
-                self._needs_foreground_frame = True
-
-    def wait_foreground_frame(self, time_out=None, deadline=None):
-        """安全检查点等待新帧；外部期限与取消有效，运行中绝不置前。"""
-        self.release_inputs(raise_on_error=True)
-        self.reset_scene(check_enabled=False)
-        if time_out is not None:
-            own_deadline = time.monotonic() + max(0, time_out)
-            deadline = min(deadline, own_deadline) if deadline is not None else own_deadline
+    def next_frame(self, time_out=6):
+        self.reset_scene()
+        start = time.time()
         while not self.exit_event.is_set():
-            frame = self.next_frame(time_out=0.25, deadline=deadline)
-            if frame is not None:
-                return frame
-            if deadline is not None and time.monotonic() >= deadline:
-                raise TimeoutError('等待目标前台新帧超时')
-        raise TaskDisabledException()
-
-    def next_frame(self, time_out=6, *, deadline=None):
-        if not (self.blocked_by_pause() or self.current_task is not None and self.current_task.paused):
-            self.reset_scene(check_enabled=False)
-        if time_out is not None:
-            own_deadline = time.monotonic() + max(0, time_out)
-            deadline = min(deadline, own_deadline) if deadline is not None else own_deadline
-        while not self.exit_event.is_set():
-            self.check_enabled(check_pause=False)
-            remaining = deadline - time.monotonic() if deadline is not None else None
-            if remaining is not None and remaining <= 0:
+            self.check_enabled()
+            if time_out is not None and time.time() - start >= time_out:
                 return None
-            paused = self.blocked_by_pause() or self.current_task is not None and self.current_task.paused
-            # 暂停中的旧执行栈不能刷新/清空启动线程正在准备的新帧。
-            ready = not paused and self._foreground_ready()
-            if not paused and ready and self.can_capture():
-                generation = self._capture_generation()
-                busy_wait = min(NEXT_FRAME_BUSY_WAIT, remaining) if remaining is not None else NEXT_FRAME_BUSY_WAIT
-                frame = self.method.get_frame(busy_wait=max(0, busy_wait))
-                self.check_enabled(check_pause=False)
-                if (frame is not None and generation == self._capture_generation()
-                        and self.interaction.should_capture()):
-                    self._publish_frame(frame, generation)
-                    return self._frame
-                if isinstance(self.interaction, PostMessageTestInteraction):
-                    # 后台失帧不允许继续盲操作，也不应耗尽任务的普通业务期限。
-                    if not getattr(self, '_foreground_waiting', False):
-                        self._foreground_waiting = True
-                        self._focus_wait_started = time.monotonic()
-                    self._needs_foreground_frame = True
-                    self.release_inputs(raise_on_error=True)
+            if self.can_capture():
+                # A one-off capture on another thread (debug screenshot,
+                # template capture) owns the request for about one frame.
+                # Waiting for it is far cheaper than the retry sleep below.
+                busy_wait = NEXT_FRAME_BUSY_WAIT
+                if time_out is not None:
+                    busy_wait = min(busy_wait, max(0, time_out - (time.time() - start)))
+                frame = self.method.get_frame(busy_wait=busy_wait)
                 if frame is not None:
-                    # 抓帧期间目标变化，丢弃旧代次，下一轮刷新后再取帧。
-                    self.release_inputs()
-                    self.reset_scene(check_enabled=False)
-            remaining = deadline - time.monotonic() if deadline is not None else 0.05
-            if remaining <= 0:
+                    height, width = frame.shape[:2]
+                    if height <= 0 or width <= 0:
+                        logger.warning(f"captured wrong size frame: {width}x{height}")
+                    self._frame = frame
+                    self._last_frame = frame
+                    self._last_frame_time = time.time()
+                    if getattr(self, '_snapshot_enabled', False):
+                        snapshot = (frame.copy(), self._last_frame_time)
+                        with self.lock:
+                            self._frame_snapshot = snapshot
+                    if self.blur_overlay_processor:
+                        self.blur_overlay_processor.next_frame(frame)
+                    return self._frame
+            if time_out is not None and time.time() - start >= time_out:
                 return None
-            # 不经过可能无限等待前台的 sleep，外部期限始终在本循环检查。
-            self._wait_for_activity(min(0.05, remaining))
+            sleep_time = 1
+            if time_out is not None:
+                sleep_time = min(sleep_time, max(0, time_out - (time.time() - start)))
+            self.sleep(sleep_time)
         raise FinishedException()
 
     def is_executor_thread(self):
@@ -670,13 +374,14 @@ class TaskExecutor:
 
     @property
     def frame(self):
-        while not self.exit_event.is_set():
-            if (not self.blocked_by_pause() and self._foreground_ready() and self._frame is not None
-                    and not getattr(self, '_needs_foreground_frame', False)
-                    and self._frame_target_generation == self._capture_generation()):
-                return self._frame
+        while self.blocked_by_pause():
+            self.sleep(1)
+        if self.exit_event.is_set():
+            logger.info("frame Exit event set. Exiting early.")
+            sys.exit(0)
+        if self._frame is None:
             self.next_frame()
-        raise FinishedException()
+        return self._frame
 
     def blocked_by_pause(self):
         """Whether the calling code should wait because the executor is paused.
@@ -684,8 +389,6 @@ class TaskExecutor:
         debug_mode ignores pause everywhere; a job ignores it only for its own
         code on the executor thread.
         """
-        if getattr(self, '_preparing_start', False):
-            return True
         if not self.paused or self.debug_mode:
             return False
         job = self.current_job
@@ -716,45 +419,54 @@ class TaskExecutor:
             raise TaskDisabledException()
 
     def sleep(self, timeout: float):
-        """业务等待排除失焦时间，恢复后取得新帧；取消检查不依赖输入守卫。"""
-        if not (self.blocked_by_pause() or self.current_task is not None and self.current_task.paused):
-            self.reset_scene(check_enabled=False)
+        """
+        Sleeps for the specified timeout, checking for an exit event every 100ms, with adjustments to prevent oversleeping.
+
+        :param timeout: The total time to sleep in seconds.
+        """
+        self.reset_scene(check_enabled=False)
         if timeout <= 0:
             return
-        deadline = self.business_time() + timeout
+        if self.debug_mode:
+            time.sleep(timeout)
+            return
         self.pause_end_time = time.time() + timeout
-        while not self.exit_event.is_set():
+        task = None
+        while True:
             self.check_enabled(check_pause=False)
-            paused = self.blocked_by_pause() or self.current_task is not None and self.current_task.paused
-            ready = not paused and self._foreground_ready()
-            if paused or self.interaction is None or not ready:
-                self._wait_for_activity(0.05)
-                continue
-            if getattr(self, '_needs_foreground_frame', False):
-                if self.next_frame(time_out=0.25) is None:
-                    continue
-            task = self.current_task
             next_sleep_check = None
-            if task is not None and task.sleep_check_interval >= 0 and not task.in_sleep_check:
-                elapsed = time.time() - task.last_sleep_check_time
-                next_sleep_check = max(0, task.sleep_check_interval - elapsed)
-                if next_sleep_check <= 0:
-                    task.in_sleep_check = True
-                    try:
-                        if self.next_frame(time_out=0.25) is not None:
+            if self.current_task is not None:
+                task = self.current_task
+                if task.sleep_check_interval >= 0:
+                    elapsed = time.time() - task.last_sleep_check_time
+                    if not task.in_sleep_check and elapsed >= task.sleep_check_interval:
+                        task.in_sleep_check = True
+                        try:
+                            self.next_frame()
                             task.sleep_check()
-                            self.reset_scene(check_enabled=False)
-                    finally:
-                        task.last_sleep_check_time = time.time()
-                        task.in_sleep_check = False
-                    next_sleep_check = task.sleep_check_interval
-            remaining = deadline - self.business_time()
-            if remaining <= 0:
-                return
-            if next_sleep_check is not None:
-                remaining = min(remaining, max(0.001, next_sleep_check))
-            self._wait_for_activity(min(0.05, remaining))
-        raise FinishedException()
+                            self.reset_scene()
+                        except Exception as e:
+                            logger.info(f"sleep_check error {task}")
+                            raise
+                        finally:
+                            task.last_sleep_check_time = time.time()
+                            task.in_sleep_check = False
+                        next_sleep_check = task.sleep_check_interval
+                    elif not task.in_sleep_check:
+                        next_sleep_check = max(0, task.sleep_check_interval - elapsed)
+            if self.exit_event.is_set():
+                logger.info("sleep Exit event set. Exiting early.")
+                sys.exit(0)
+            if not (self.blocked_by_pause() or (
+                    self.current_task is not None and self.current_task.paused) or self.interaction is None or not self.interaction.should_capture()):
+                to_sleep = self.pause_end_time - time.time()
+                if to_sleep <= 0:
+                    return
+                if next_sleep_check is not None:
+                    to_sleep = min(to_sleep, next_sleep_check)
+                self._wait_for_activity(to_sleep)
+            else:
+                self._wait_for_activity(0.1)
 
     def _wake_executor(self):
         condition = getattr(self, '_wake_condition', None)
@@ -787,14 +499,9 @@ class TaskExecutor:
         if task is not None:
             if self.current_task != task:
                 raise Exception(f"Can only pause current task {self.current_task}")
-            # 后台手势持有会话锁，先发布暂停让它的检查点退出，再等待清理锁。
-            task._paused = True
-            self._wake_executor()
-            self.release_inputs()
         elif not self.paused:
             self.paused = True
             self._wake_executor()
-            self.release_inputs()
             communicate.executor_paused.emit(self.paused)
             self.reset_scene(check_enabled=False)
             self.pause_start = time.time()
@@ -802,13 +509,8 @@ class TaskExecutor:
 
     def stop_current_task(self):
         if task := self.current_task:
-            task._enabled = False
-            self._wake_executor()
-            self.cancel_start_request(task)
             task.disable()
             task.unpause()
-        else:
-            self.release_inputs()
 
     def _start_thread_locked(self):
         if self.thread is None:
@@ -831,8 +533,7 @@ class TaskExecutor:
     def exclusive_owner(self):
         return self._exclusive_owner
 
-    def submit(self, fn, name=None, owner=None, capture=None, interaction=None, ignore_pause=True,
-               defer_while_unfocused=False):
+    def submit(self, fn, name=None, owner=None, capture=None, interaction=None, ignore_pause=True):
         """Run ``fn`` once on the executor thread and return its ExecutorJob.
 
         Jobs run before queued tasks, as soon as the running task finishes, and
@@ -842,7 +543,7 @@ class TaskExecutor:
         holder's jobs are accepted.
         """
         job = ExecutorJob(self, fn, name=name, owner=owner, capture=capture, interaction=interaction,
-                          ignore_pause=ignore_pause, defer_while_unfocused=defer_while_unfocused)
+                          ignore_pause=ignore_pause)
         with self.lock:
             if self._exclusive_owner is not None and owner != self._exclusive_owner:
                 raise ExecutorBusyException(self._exclusive_owner)
@@ -867,8 +568,6 @@ class TaskExecutor:
         if job.future.done():
             return False
         job._cancel_requested.set()
-        if self.current_job is job:
-            self.release_inputs()
         self._wake_executor()
         return True
 
@@ -923,10 +622,8 @@ class TaskExecutor:
 
     def _pop_job(self):
         with self.lock:
-            for index, job in enumerate(self._job_queue):
-                if job.defer_while_unfocused and self.foreground_waiting:
-                    continue
-                return self._job_queue.pop(index)
+            if self._job_queue:
+                return self._job_queue.pop(0)
         return None
 
     def _run_job(self, job):
@@ -939,75 +636,57 @@ class TaskExecutor:
         logger.info(f'start {job}')
         self.current_job = job
         start = time.time()
-        error, result = None, None
         try:
-            self.release_inputs(raise_on_error=True)
             self.reset_scene(check_enabled=False)
             result = job.fn()
-        except BaseException as caught:
-            error = caught
-            if isinstance(caught, TaskDisabledException):
+        except BaseException as e:
+            if isinstance(e, TaskDisabledException):
                 logger.info(f'{job} cancelled')
-            elif not isinstance(caught, (FinishedException, SystemExit)):
-                logger.error(f'{job} raised', caught)
-        finally:
-            # Future 终态发布在真实清理之后，调用方才可开始下一轮工作。
-            try:
-                self.release_inputs(raise_on_error=True)
-            except ForegroundInputError as cleanup_error:
-                if error is None:
-                    error = cleanup_error
-            self.current_job = None
-            self.reset_scene(check_enabled=False)
-        if error is not None:
-            job.future.set_exception(error)
+            elif not isinstance(e, (FinishedException, SystemExit)):
+                logger.error(f'{job} raised', e)
+            job.future.set_exception(e)
         else:
             job.future.set_result(result)
+        finally:
+            self.current_job = None
+            self.reset_scene(check_enabled=False)
         logger.info(f'end {job}, cost: {time.time() - start:.2f}s')
 
     def wait_condition(self, condition, time_out=0, pre_action=None, post_action=None, settle_time=-1,
-                       raise_if_not_found=False, *, deadline=None):
+                       raise_if_not_found=False):
         self.reset_scene()
-        time_out = self.wait_scene_timeout if time_out == 0 else time_out
-        start = self.business_time()
-        settled = None
-        focus_wait = self.focus_wait_seconds
+        start = time.time()
+        if time_out == 0:
+            time_out = self.wait_scene_timeout
+        settled = 0
         while not self.exit_event.is_set():
-            self.check_enabled(check_pause=False)
-            if deadline is not None and time.monotonic() >= deadline:
-                break
-            if not self._foreground_ready():
-                settled = None
-                self.next_frame(time_out=0.25, deadline=deadline)
-                continue
-            if self.business_time() - start >= time_out:
-                break
             if pre_action is not None:
                 pre_action()
-            remaining = max(0, time_out - (self.business_time() - start))
-            if self.next_frame(time_out=min(0.25, remaining), deadline=deadline) is None:
-                continue
+            self.next_frame()
             result = condition()
-            current_focus_wait = self.focus_wait_seconds
-            if current_focus_wait != focus_wait:
-                # 抓帧或条件内部可能已经失焦并恢复，连续稳定期不能跨过这次中断。
-                settled = None
-                focus_wait = current_focus_wait
             if result:
-                settle = self.wait_until_settle_time if settle_time == -1 else settle_time
-                now = self.business_time()
-                if settle <= 0 or settled is not None and now - settled >= settle:
+                result_str = list_or_obj_to_str(result)
+                if settle_time == -1:
+                    settle_time = self.wait_until_settle_time
+                if settle_time > 0:
+                    now = time.time()
+                    if settled > 0 and now - settled > settle_time:
+                        logger.debug(f"found result {result_str} {(now - start):.3f}")
+                        return result
+                    if settled == 0:
+                        logger.debug(f"found result {result_str} {(now - start):.3f}")
+                        settled = now
+                    continue
+                else:
+                    logger.debug(f"found result {result_str} {(time.time() - start):.3f}")
                     return result
-                if settled is None:
-                    settled = now
-                # 条件已出现时只等待稳定，补救动作可能反而关闭确认框。
-                continue
             else:
-                settled = None
+                settled = 0
             if post_action is not None:
                 post_action()
-        if self.exit_event.is_set():
-            raise FinishedException()
+            if time.time() - start > time_out:
+                logger.info(f"wait_until timeout {condition} {time_out} seconds")
+                break
         if raise_if_not_found:
             raise WaitFailedException()
         return None
@@ -1030,45 +709,7 @@ class TaskExecutor:
         self._wake_executor()
         return True
 
-    def has_start_request(self, task):
-        with self.lock:
-            return task in getattr(self, '_queued_start_requests', {})
-
-    def queue_start_request(self, task, request):
-        """把外部意图与队列项一起保留，不能打断正在执行的键鼠手势。"""
-        with self.lock:
-            requests = getattr(self, '_queued_start_requests', None)
-            if requests is None:
-                requests = self._queued_start_requests = {}
-            if task in requests:
-                return False
-            if getattr(request, 'cancelled', False) or self.exit_event.is_set():
-                return False
-            requests[task] = request
-        self._wake_executor()
-        return True
-
-    def cancel_start_request(self, task=None):
-        with self.lock:
-            requests = getattr(self, '_queued_start_requests', {})
-            if task is None:
-                cancelled = list(requests.items())
-                requests.clear()
-            else:
-                request = requests.pop(task, None)
-                cancelled = [(task, request)] if request is not None else []
-            for queued_task, _ in cancelled:
-                # 删除请求与禁用队列项必须同步，否则已启用任务可能绕过开始准备。
-                queued_task._enabled = False
-                if queued_task in self.onetime_task_queue:
-                    self.onetime_task_queue.remove(queued_task)
-        for queued_task, request in cancelled:
-            request.cancel()
-            communicate.task.emit(queued_task)
-        return bool(cancelled)
-
     def remove_onetime_task(self, task):
-        self.cancel_start_request(task)
         if task not in self.onetime_tasks:
             return False
         removed = False
@@ -1097,7 +738,7 @@ class TaskExecutor:
 
     def next_task(self) -> tuple:
         if self.exit_event.is_set():
-            logger.error("next_task exit_event.is_set exit")
+            logger.error(f"next_task exit_event.is_set exit")
             return None, False, False
         with self.lock:
             while self.onetime_task_queue:
@@ -1105,9 +746,6 @@ class TaskExecutor:
                 if onetime_task.enabled:
                     logger.info(f'get queued onetime_task {onetime_task.name}')
                     return onetime_task, True, False
-                request = getattr(self, '_queued_start_requests', {}).pop(onetime_task, None)
-                if request is not None:
-                    request.cancel()
         for onetime_task in self.onetime_tasks:
             if onetime_task.enabled:
                 logger.info(f'get one enabled onetime_task {onetime_task.name}')
@@ -1140,28 +778,20 @@ class TaskExecutor:
         ]
         return min(delays, default=default)
 
-    def _prepare_task_for_run(self, is_trigger_task, request_focus=False):
-        """只消费排队时已存在的外部请求，内部轮询不会创建激活机会。"""
-        with self.lock:
-            request = getattr(self, '_queued_start_requests', {}).pop(self.current_task, None)
-        if request is not None:
-            return self.prepare_start(request)
-        wait = getattr(self.device_manager, 'wait_for_binding', None)
-        if callable(wait):
-            wait(cancel_check=lambda: self.check_input_cancelled(allow_pause=True))
-        interaction = self.interaction
-        if isinstance(interaction, NonoInteraction):
-            if request_focus and not is_trigger_task:
-                interaction.on_run()
-            else:
-                interaction.refresh_target()
-        elif isinstance(interaction, PostMessageTestInteraction):
-            interaction.refresh_target()
-        elif not is_trigger_task and interaction is not None:
-            interaction.on_run()
+    def _prepare_task_for_run(self, is_trigger_task):
+        """Prepare a task's input backend before the first frame is requested.
+
+        Foreground interaction backends such as Pynput only report a capture
+        frame while the target window is active.  One-time tasks used to
+        request that frame first and only bring the target window forward from
+        inside ``task.run()``, which is too late and can leave the task waiting
+        indefinitely.
+        """
+        if not is_trigger_task and self.interaction is not None:
+            self.interaction.on_run()
 
     def execute(self):
-        logger.info("start execute")
+        logger.info(f"start execute")
         while not self.exit_event.is_set():
             wake_version = self._get_wake_version()
             job = self._pop_job()
@@ -1181,6 +811,9 @@ class TaskExecutor:
             elif time.time() - self._last_frame_time > 0.2:
                 self.reset_scene()
             try:
+                # Never attach a frame captured for a previous task to this
+                # task's error screenshot.
+                self._last_frame = self._frame
                 task.start_time = time.time()
                 task.running = True
                 self.current_task = task
@@ -1188,12 +821,10 @@ class TaskExecutor:
                     communicate.task.emit(task)
                 self._prepare_task_for_run(is_trigger_task)
                 if cycled or self._frame is None:
-                    if self.next_frame(time_out=4) is None:
-                        if is_trigger_task:
-                            logger.info("no frame available, skip remaining trigger tasks")
-                            self.trigger_task_index = len(self.trigger_tasks) - 1
-                            continue
-                        self.wait_foreground_frame()
+                    if self.next_frame(time_out=4) is None and is_trigger_task:
+                        logger.info("no frame available, skip remaining trigger tasks")
+                        self.trigger_task_index = len(self.trigger_tasks) - 1
+                        continue
                 if is_trigger_task:
                     if task.run():
                         self.trigger_task_index = -1
@@ -1203,16 +834,10 @@ class TaskExecutor:
                     prevent_sleeping(True)
                     try:
                         logger.debug(f'start running onetime_task {task.name}')
-                        if getattr(task, '_foreground_resume_pending', False):
-                            self.wait_foreground_frame()
-                            task._foreground_resume_pending = False
-                            task.resume_after_foreground()
-                        else:
-                            task.run()
+                        task.run()
                         logger.debug(f'end running onetime_task {task.name}')
                     finally:
                         prevent_sleeping(False)
-                    self.release_inputs(raise_on_error=True)
                     task.disable()
                     communicate.task_done.emit(task)
                     if task.exit_after_task or task.config.get('Exit After Task'):
@@ -1222,20 +847,17 @@ class TaskExecutor:
                         self.device_manager.stop_hwnd()
                         time.sleep(5)
                         communicate.quit.emit()
-            except ForegroundInputInterrupted as error:
-                self.release_inputs()
-                self.reset_scene(check_enabled=False)
-                self._notify_foreground_resume = True
-                logger.info(f'输入中断，等待安全恢复点：{error}')
-                if not is_trigger_task:
-                    task._foreground_resume_pending = True
             except TaskDisabledException:
                 logger.info(f"TaskDisabledException, continue {task}")
+                if not is_trigger_task:
+                    # A one-time task that raised TaskDisabledException itself
+                    # is finished; trigger tasks keep their enabled setting.
+                    task.disable()
                 self._finish_task(task, is_trigger_task)
                 communicate.notification.emit('Stopped', task.name, False,
                                               False, None, None, None)
             except FinishedException:
-                logger.info("FinishedException, breaking")
+                logger.info(f"FinishedException, breaking")
                 break
             except Exception as e:
                 if isinstance(e, CaptureException):
@@ -1252,8 +874,12 @@ class TaskExecutor:
                 communicate.notification.emit(error, name, True, True, None, params, None)
                 task.info_set(task._app.tr('Error'), error)
                 logger.error(f"{name} exception stopped", e)
-                if self._frame is not None:
-                    communicate.screenshot.emit(self._frame, name, True, None)
+                # sleep() and reset_scene() clear _frame, so a task that raises
+                # right after waiting has no current frame; fall back to the
+                # last frame captured for this task.
+                frame = self._frame if self._frame is not None else self._last_frame
+                if frame is not None:
+                    communicate.screenshot.emit(frame, error_screenshot_name(task, e), True, None)
                 self.current_task = None
                 communicate.task.emit(None)
             finally:
@@ -1261,7 +887,6 @@ class TaskExecutor:
         self.destroy()
 
     def _finish_task(self, task, is_trigger_task):
-        self.release_inputs()
         if self.current_task is None and not task.running:
             return
         task.running = False
@@ -1273,8 +898,6 @@ class TaskExecutor:
         logger.info('stop')
         self.exit_event.set()
         self._wake_executor()
-        self.cancel_start_request()
-        self.release_inputs()
 
     def destroy(self):
         lock = getattr(self, '_destroy_lock', None)
@@ -1284,10 +907,7 @@ class TaskExecutor:
             if getattr(self, '_destroyed', False):
                 return
             self._destroyed = True
-        self.exit_event.set()
-        self._wake_executor()
-        logger.info('Executor destroy')
-        self.release_inputs()
+        logger.info(f'Executor destroy')
         with self.lock:
             jobs, self._job_queue = self._job_queue, []
         for job in jobs:

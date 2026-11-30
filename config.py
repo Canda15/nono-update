@@ -4,10 +4,12 @@ from pathlib import Path
 
 from ok import Box, ConfigOption, Icon
 from ok.util.GlobalConfig import create_basic_options
+from src.nono.input_support import configure_inputs
+from src.game_launcher import get_game_launch_arguments
 from src.task.process_feature import process_feature
 from src.task.task_icons import task_icon
 
-version = "v3.8.4-xmod.4"
+version = "v3.8.18-xmod"
 
 
 def _find_most_recently_run_pc_exe():
@@ -174,7 +176,8 @@ config = {
         'group:Echo Management': {'light': '#8C651A', 'dark': '#E8C27C'},
         'group:Multi-account': {'light': '#7650A5', 'dark': '#C2A3EA'},
     },
-    'config_folder': 'configs',
+    # 便携更新会替换程序目录，用户配置与工坊队伍共用安装器提供的稳定目录。
+    'config_folder': str(Path(os.environ.get('NONO_USER_DATA_ROOT', '.')) / 'configs'),
     'blur_area': blur_area,
     'gui_icon': 'icons/icon.png',
     'global_configs': [basic_config_option, key_config_option, char_config_option, monthly_card_config_option],
@@ -186,7 +189,7 @@ config = {
             'use_npu': True,
         }
     },
-    'plugin': True,  # 保留 NoNo 的插件及自定义任务支持。
+    'plugin': False,
     'my_app': ['src.globals', 'Globals'],
     'start_timeout': 120,  # default 60
     'wait_until_settle_time': 0,
@@ -212,10 +215,10 @@ config = {
                            re.compile('CNativeLoginDlg'), 'Static', 'ComboBox', 'ComboLBox', 'Button'
                            ],
         'calculate_pc_exe_path': calculate_pc_exe_path,
-        'start_exe': False,  # 游戏由用户手动打开，所有开始入口只连接现有窗口。
+        'launch_arguments': get_game_launch_arguments,
         'exe': 'Client-Win64-Shipping.exe',
         'hwnd_class': 'UnrealWindow',
-        'interaction': ['nono', 'post_message_test'],
+        'interaction': ['PostMessage', 'Pynput'],
         'capture_method': ['WGC', 'WGC_HDR','BitBlt_RenderFull'],  # Windows版本支持的话, 优先使用WGC, 否则使用BitBlt_Full
         'check_hdr': False,
         'force_no_hdr': False,
@@ -223,11 +226,18 @@ config = {
         'check_night_light': True,
         'force_no_night_light': False,
     },
+    # Optional: run the PC game in a Windows child session so tasks never move the
+    # user's own mouse or keyboard. Uses the 'windows' settings above to find the game.
+    'child_session': {
+        'resolution': (1920, 1080),
+        'nick': 'Wuthering Waves (Child Session)',
+    },
     'browser': {
         'url': 'https://mc.kurogames.com/cloud/#/',
         'resolution': (1920, 1080),
         'channels': ['msedge', 'chrome', 'chromium'],
-        # 避免 HDR 显示器上的直接视频叠加层导致 WGC 截图颜色失真。
+        'capture': 'webrtc',
+        # Keep SDR video in the compositor; direct video overlays clip WGC colors on HDR displays.
         'args': ['--webrtc-ip-handling-policy=default', '--force-color-profile=srgb',
                  '--disable-direct-composition'],
         'nick': '云游戏(需要Win11并安装Chrome或Edge)',
@@ -245,12 +255,12 @@ config = {
     },
     'links': {
         'default': {
-            'github': 'https://github.com/ok-oldking/ok-wuthering-waves',
+            'github': 'https://github.com/Canda15/ok-wuthering-waves',
             'discord': 'https://discord.gg/vVyCatEBgA',
             'faq': 'https://ok-script.com/ok-ww/'
         },
         'zh_CN': {
-            'github': 'https://github.com/ok-oldking/ok-wuthering-waves',
+            'github': 'https://github.com/Canda15/ok-wuthering-waves',
             'discord': 'https://discord.gg/vVyCatEBgA',
             'faq': 'https://ok-script.com/ok-ww',
         },
@@ -267,7 +277,8 @@ config = {
     </p>
 """,
     'screenshots_folder': "screenshots",
-    'gui_title': 'OK-WW',  # Optional
+    'gui_title': 'NoNo',
+    'custom_tabs': [['src.gui.CharacterCodeTab', 'CharacterCodeTab']],
     'game_name': 'Wuthering Waves',
     # 'coco_feature_folder': get_path(__file__, 'assets/coco_feature'),  # required if using feature detection
     'log_file': 'logs/ok-ww.log',  # Optional, auto rotating every day
@@ -277,18 +288,21 @@ config = {
     'version': version,
     'onetime_tasks': [  # tasks to execute
         ["src.task.DailyTask", "DailyTask"],
+        ["src.task.GalGameTask", "GalGameTask"],
+        ["src.task.RahaiBlocksTask", "RahaiBlocksTask"],
         ["src.task.FarmEchoTask", "FarmEchoTask"],
         ["src.task.NightmareNestTask", "NightmareNestTask"],
         ["src.task.TacetTask", "TacetTask"],
         ["src.task.ForgeryTask", "ForgeryTask"],
         ["src.task.SimulationTask", "SimulationTask"],
+        ["src.task.CultivationTask", "CultivationTask"],
         ["src.task.MultiAccountDailyTask", "MultiAccountDailyTask"],
         ["src.task.MultiAccountConfigTask", "MultiAccountConfigTask"],
         ["src.task.MergeEchoTask", "MergeEchoTask"],
         ["src.task.EnhanceEchoTask", "EnhanceEchoTask"],
         ["src.task.ChangeEchoTask", "ChangeEchoTask"],
         ["src.task.GardenTask", "GardenTask"],
-        ["src.task.TacetEliminationTask", "TacetEliminationTask"],
+        ["src.task.RedeemCodeTask", "RedeemCodeTask"],
         # ["src.task.DiagnosisTask", "DiagnosisTask"],
     ], 'trigger_tasks': [
         ["src.task.AutoCombatTask", "AutoCombatTask"],
@@ -298,10 +312,6 @@ config = {
         ["src.task.FastTravelTask", "FastTravelTask"],
         ["src.task.MouseResetTask", "MouseResetTask"],
     ], 'scene': ["src.scene.WWScene", "WWScene"],
-    'update_pyappify': {
-        'to_version': '1.2.3',
-        'zip_url': 'https://github.com/ok-oldking/ok-wuthering-waves/releases/download/v3.5.30/ok-ww-win32.zip',
-        'sha256': '447207edbfb6944beb994347048e155df99775eb18c87dcae54dda125071c94a',
-    }
-
 }
+
+configure_inputs(config)

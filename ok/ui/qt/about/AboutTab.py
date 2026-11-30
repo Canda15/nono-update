@@ -229,14 +229,14 @@ class AboutTab(QWidget):
             {"name": AboutTab.tr_static("Neverness to Everness"),
              "url": "https://github.com/BnanZ0/ok-neverness-to-everness", "website": "https://ok-script.com/ok-nte/"},
             {"name": AboutTab.tr_static("BrownDust II"), "url": "https://github.com/GodRaymond233/ok-bd2"},
-            {"name": AboutTab.tr_static("Azur Promilia"), "url": "https://github.com/longer-sausage/OK-AzurPromilia"},
+            {"name": AboutTab.tr_static("Azur Promilia"), "url": "https://github.com/longer-sausage/ok-ap"},
         ]
 
         def normalize(url):
             return url.strip().lower().rstrip('/') if url else ""
 
         current = normalize(get_localized_app_config(config.get('links') or {}, 'github'))
-        return []  # NoNo:自维护分支不展示框架作者的其他项目(见 selfhost/framework_patches.py)
+        return [project for project in projects if normalize(project['url']) != current]
 
     @staticmethod
     def tr_static(text):

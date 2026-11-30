@@ -6,7 +6,7 @@ import tempfile
 import zipfile
 from pathlib import Path, PurePosixPath
 
-from ok.util.file import get_downloads_folder, get_user_data_path, read_json_file, write_json_file
+from ok.util.file import get_downloads_folder
 from ok.util.logger import Logger
 
 logger = Logger.get_logger(__name__)
@@ -19,30 +19,38 @@ MAX_ARCHIVE_MEMBERS = 10_000
 
 
 def get_ok_tasks_folder():
-    return get_user_data_path(OK_TASKS_FOLDER)
+    return os.path.join(os.getcwd(), OK_TASKS_FOLDER)
 
 
 def get_ok_import_folder():
-    return get_user_data_path(OK_IMPORT_FOLDER)
+    return os.path.join(os.getcwd(), OK_IMPORT_FOLDER)
 
 
 def load_manifest(folder=None):
-    """仅在任务清单不存在时使用空清单，损坏或读取失败交给调用者处理。"""
+    """Load manifest.json from the given folder (default: ok_tasks)."""
     if folder is None:
         folder = get_ok_tasks_folder()
     manifest_path = os.path.join(folder, MANIFEST_FILE)
-    manifest = read_json_file(manifest_path, strict=True)
-    return {} if manifest is None else manifest
+    if os.path.exists(manifest_path):
+        try:
+            with open(manifest_path, 'r', encoding='utf-8-sig') as f:
+                return json.load(f)
+        except Exception as e:
+            logger.error(f"Failed to load manifest: {e}")
+    return {}
 
 
 def save_manifest(manifest, folder=None):
-    """原子提交任务清单，保存失败时保留已有字节并向上传递错误。"""
-    if not isinstance(manifest, dict):
-        raise ValueError('任务清单必须是 JSON 对象（TASK_MANIFEST_OBJECT_REQUIRED）')
+    """Save manifest.json to the given folder (default: ok_tasks)."""
     if folder is None:
         folder = get_ok_tasks_folder()
+    os.makedirs(folder, exist_ok=True)
     manifest_path = os.path.join(folder, MANIFEST_FILE)
-    write_json_file(manifest_path, manifest)
+    try:
+        with open(manifest_path, 'w', encoding='utf-8') as f:
+            json.dump(manifest, f, indent=2, ensure_ascii=False)
+    except Exception as e:
+        logger.error(f"Failed to save manifest: {e}")
 
 
 def get_task_files(folder=None):

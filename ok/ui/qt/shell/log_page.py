@@ -21,8 +21,8 @@ from ok.ui.qt.kit.buttons import Button
 from ok.ui.qt.kit.inputs import ComboBox
 from ok.ui.qt.kit.labels import Label
 from ok.ui.qt.kit.theme import theme
+from ok.ui.qt.shell import diagnostics
 from ok.util.config import Config
-from ok.util.file import get_user_data_path
 
 LOG_LINE_PATTERN = re.compile(
     r"^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2},\d{3}\s+"
@@ -132,7 +132,7 @@ class LogPage(QWidget):
         super().__init__(parent)
         self.setObjectName("LogPage")
         self.config = Config("log_window", {"level": "ALL", "filter_text": ""})
-        self.log_file = Path(log_file or get_user_data_path('logs', 'ok-script.log'))
+        self.log_file = Path(log_file or Path.cwd() / "logs" / "ok-script.log")
         self.buffer = LogBuffer(MAX_LINES)
         self._position = 0
         self._file_id = None
@@ -150,6 +150,8 @@ class LogPage(QWidget):
         self.pause_button.clicked.connect(self.toggle_pause)
         self.clear_button = Button(_t("Clear"), "x", "subtle")
         self.clear_button.clicked.connect(self.clear)
+        self.export_button = Button(QCoreApplication.translate("StartTab", "Export Logs"), "export", "subtle")
+        self.export_button.clicked.connect(diagnostics.export_logs)
         self.tail_button = Button(QCoreApplication.translate("LogPage", "Jump to latest"), "chevron-down", "subtle")
         self.tail_button.clicked.connect(self.scroll_to_tail)
         self.tail_button.hide()
@@ -163,6 +165,7 @@ class LogPage(QWidget):
         toolbar.addWidget(self.tail_button)
         toolbar.addWidget(self.pause_button)
         toolbar.addWidget(self.clear_button)
+        toolbar.addWidget(self.export_button)
 
         self.view = QPlainTextEdit()
         self.view.setObjectName("logView")

@@ -52,9 +52,9 @@ def run_in_new_thread(func):
 
 def _write_shutdown_thread_dump():
     """Persist all live Python stacks without depending on logging shutdown."""
-    from ok.util.file import ensure_dir_for_file, get_user_data_path
+    from ok.util.file import ensure_dir_for_file, get_relative_path
 
-    output_file = get_user_data_path('logs', 'shutdown_thread_dumps.txt')
+    output_file = get_relative_path(os.path.join('logs', 'shutdown_thread_dumps.txt'))
     ensure_dir_for_file(output_file)
     threads = {thread.ident: thread for thread in threading.enumerate()}
     dumps = []
@@ -313,7 +313,7 @@ def check_mutex(wait_time=5, kill_wait_time=3, gui=False):
     path = os.getcwd()
     # Try to create a named mutex
     mutex_name = hashlib.md5(path.encode()).hexdigest()
-    owner_file = os.path.join(tempfile.gettempdir(), f'{mutex_name}.pid')
+    owner_file = os.path.join(tempfile.gettempdir(), f'ok-script-{mutex_name}.pid')
     mutex = _CreateMutex(0, False, mutex_name)
     if not mutex:
         raise ctypes.WinError()

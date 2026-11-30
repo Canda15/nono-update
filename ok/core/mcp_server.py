@@ -17,7 +17,6 @@ import psutil
 from ok import og
 from ok.core.mcp_runner import McpTaskRunner
 from ok.core.skills import get_skill as read_skill, list_skills as discover_skills
-from ok.util.file import get_user_data_path
 from ok.util.logger import Logger
 
 
@@ -28,11 +27,20 @@ def bind_mcp_socket(port):
     """Reserve the first available loopback port, incrementing on conflicts only."""
     if not 0 <= port <= 65535:
         raise ValueError('mcp.port must be between 0 and 65535')
+    # On Windows, binding 127.0.0.1:port fails with EACCES (errno 13 /
+    # winerror 10013) instead of EADDRINUSE/10048 when another process already
+    # listens on 0.0.0.0:port. Common offender: Baidu IME holds 0.0.0.0:8765,
+    # which made enabling the MCP server fail with [Errno 13]. Treat it as a
+    # port conflict too and retry the next port; the actual port is written
+    # back to the connection file, so clients discover it dynamically.
+    conflict_errnos = (errno.EADDRINUSE, errno.EACCES)
+    conflict_winerrors = (10048, 10013)
     while True:
         try:
             return socket.create_server(('127.0.0.1', port))
         except OSError as error:
-            if error.errno != errno.EADDRINUSE and getattr(error, 'winerror', None) != 10048:
+            if (error.errno not in conflict_errnos
+                    and getattr(error, 'winerror', None) not in conflict_winerrors):
                 raise
             if port == 65535:
                 raise OSError(errno.EADDRINUSE, 'No available MCP port up to 65535') from error
@@ -52,7 +60,7 @@ def discover_mcp_servers(project_directories=None, *, artifact_directory='logs/m
         project_directories = [project_directories]
     servers = {}
     for project in project_directories:
-        directory = Path(get_user_data_path(artifact_directory, base_path=project)).resolve()
+        directory = (Path(project) / artifact_directory).resolve()
         paths = sorted((directory / 'connections').glob('*.json'))
         paths.append(directory / 'connection.json')  # Also support older servers.
         for path in paths:
@@ -127,6 +135,8 @@ def create_mcp_app(runner, token, port, request_exit=None):
         'until the reload finishes before testing. Read the reload-tasks skill for this workflow. '
         'Write a local Python file defining class Task(BaseTask) with reset_to_start(), '
         'verify_start_state(), and run(). Call run_task with its absolute path. '
+        'For quick probes such as one click or key press, call run_code with a snippet '
+        'using self (a fresh BaseTask); it skips reset and verification. '
         'Read logs and screenshots directly from the returned local paths. '
         'Use assertions in run() to verify success. A stopping run still owns the executor. '
         'If runtime state cannot be cleared or reset, code is stuck, or cached dependencies '
@@ -181,6 +191,18 @@ def create_mcp_app(runner, token, port, request_exit=None):
         Edit the file and invoke again to load a fresh task instance.
         """
         return await asyncio.to_thread(runner.run_task, file_path)
+
+    @mcp.tool()
+    async def run_code(source: str) -> dict[str, Any]:
+        """Run a Python snippet for probing, with self bound to a fresh BaseTask.
+
+        Example: self.click(123, 456); self.send_key('esc'). Skips reset and
+        start-state verification. A trailing expression's repr becomes the result.
+        get_task(task_id) returns a registered task by an ID from list_tasks.
+        Returns a run ID immediately; source is saved as source.py in the artifacts.
+        Put finished behavior in task files, not snippets.
+        """
+        return await asyncio.to_thread(runner.run_code, source)
 
     @mcp.tool()
     async def get_run_status(run_id: str) -> dict[str, Any]:
@@ -268,11 +290,18 @@ class LocalMcpServer:
     def _prepare_device(self):
         executor = self.runtime.task_executor
         executor.check_enabled()
+        manager = self.runtime.device_manager
+        manager.do_refresh(True)
+        if manager.get_preferred_device() is None:
+            raise RuntimeError('No target device selected in the project configuration')
         controller = self.runner.app.start_controller
-        # 设备准备也服务于截图，只连接现有游戏，不建立输入激活请求。
-        controller.connect_existing_device(
-            prepare_only=executor.current_task is not None,
-            cancel_check=lambda: executor.check_enabled(check_pause=False))
+        if controller.start_exe:
+            if not controller.start_device(initial_refresh_done=True):
+                raise RuntimeError('Target device could not be started; inspect the application log')
+        else:
+            error = controller.check_device_error()
+            if error:
+                raise RuntimeError(error)
         executor.check_enabled()
 
     def start(self):

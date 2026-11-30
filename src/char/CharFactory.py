@@ -138,7 +138,6 @@ _char_dict_raw = {
     Labels.char_aemeath: {'cls': Aemeath, 'char_type': CharType.MAIN_DPS, 'ring_index': Elements.FIRE},
     Labels.char_xigelika: {'cls': Xigelika, 'char_type': CharType.MAIN_DPS, 'ring_index': Elements.WIND},
     Labels.char_luhesi: {'cls': Luhesi, 'char_type': CharType.MAIN_DPS, 'ring_index': Elements.SPECTRO},
-    # 皮肤只扩展头像别名；规范身份和高置信旧实例继续复用绯雪原角色。
     (Labels.char_hiyuki, Labels.char_hiyuki2): {'cls': Hiyuki, 'char_type': CharType.MAIN_DPS,
                                              'ring_index': Elements.ICE},
     Labels.char_lucilla: {'cls': Lucilla, 'char_type': CharType.SUB_DPS, 'ring_index': Elements.ICE,
@@ -231,7 +230,7 @@ def get_char_by_pos(task, box, index, old_char):
 
 
 def apply_team_char_classes(task, chars):
-    """Apply custom code only after the complete three-character team is known."""
+    """三名角色都已识别后才能按整队选取用户启用的代码。"""
     if len(chars) != 3 or any(char is None for char in chars):
         return chars
     infos = [char_dict.get(char.char_name) for char in chars]
@@ -247,13 +246,8 @@ def apply_team_char_classes(task, chars):
         if type(char) is desired_cls:
             continue
         replacement = desired_cls(
-            task,
-            char.index,
-            char_name=char.char_name,
-            confidence=char.confidence,
-            ring_index=char.ring_index,
-            char_type=char.char_type,
-            buff_time=char.buff_time,
+            task, char.index, char_name=char.char_name, confidence=char.confidence,
+            ring_index=char.ring_index, char_type=char.char_type, buff_time=char.buff_time,
         )
         replacement.__dict__.update(char.__dict__)
         chars[index] = replacement

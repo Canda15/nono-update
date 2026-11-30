@@ -19,6 +19,15 @@ CREATE_START_MENU_SHORTCUT = 'Create Start Menu Shortcut'
 CREATE_DESKTOP_SHORTCUT = 'Create Desktop Shortcut'
 NOTIFICATION_OPTION_NAME = 'Notification'
 SYSTEM_NOTIFICATION_ENABLED = 'System Notification'
+BARK_NOTIFICATION_ENABLED = 'Bark Notification'
+BARK_SERVER_URL = 'Bark Server URL'
+BARK_DEVICE_KEY = 'Bark Device Key'
+BARK_GROUP = 'Bark Group'
+BARK_ICON = 'Bark Icon'
+BARK_SOUND = 'Bark Sound'
+BARK_LEVEL = 'Bark Level'
+BARK_URL = 'Bark URL'
+BARK_ARCHIVE = 'Bark Archive'
 DISCORD_NOTIFICATION_ENABLED = 'Discord Notification'
 DISCORD_WEBHOOK = 'Discord Webhook'
 QQ_NOTIFICATION_ENABLED = 'QQ Desktop Notification (Not Reliable)'
@@ -34,6 +43,9 @@ QQ_BOT_NOTIFICATION_ENABLED = 'QQ Bot API Notification'
 QQ_BOT_APP_ID = 'QQ Bot API App ID'
 QQ_BOT_TOKEN = 'QQ Bot API Token'
 QQ_BOT_CHANNEL_ID = 'QQ Bot API Channel ID'
+PUSHPLUS_NOTIFICATION_ENABLED = 'PushPlus Notification'
+PUSHPLUS_TOKEN = 'PushPlus Token'
+PUSHPLUS_TOPIC = 'PushPlus Topic'
 SMTP_NOTIFICATION_ENABLED = 'SMTP Notification'
 SMTP_HOST = 'SMTP Host'
 SMTP_PORT = 'SMTP Port'
@@ -67,21 +79,25 @@ BASIC_GROUP_DEVELOPER = 'Developer'
 BASIC_GROUP_BLUR = 'Blur'
 
 _basic_options_default = {
+    'Auto Start Game When App Starts': False,
     'Exit App when Game Exits': False,
     'Auto Resize Game Window': True,
     'Mute Game while in Background': False,
+    'Launch with DX11': False,
     'Start/Stop': 'F9',
     'Trigger Interval': 1,
     'Minimize Window to System Tray when Closing': False,
     KILL_LAUNCHER_AFTER_START: True,
-    CREATE_START_MENU_SHORTCUT: False,
-    CREATE_DESKTOP_SHORTCUT: False,
+    CREATE_START_MENU_SHORTCUT: True,
+    CREATE_DESKTOP_SHORTCUT: True,
     ENABLE_MCP_SERVER: False,
 }
 _basic_options_group = {
+    'Auto Start Game When App Starts': BASIC_GROUP_GAME,
     'Exit App when Game Exits': BASIC_GROUP_GAME,
     'Auto Resize Game Window': BASIC_GROUP_GAME,
     'Mute Game while in Background': BASIC_GROUP_GAME,
+    'Launch with DX11': BASIC_GROUP_GAME,
     'Start/Stop': BASIC_GROUP_TASKS,
     'Trigger Interval': BASIC_GROUP_TASKS,
     'Minimize Window to System Tray when Closing': BASIC_GROUP_APPLICATION,
@@ -94,8 +110,8 @@ _basic_options_group = {
     'Blur Interval': BASIC_GROUP_BLUR,
 }
 _shortcut_options_default = {
-    CREATE_START_MENU_SHORTCUT: False,
-    CREATE_DESKTOP_SHORTCUT: False,
+    CREATE_START_MENU_SHORTCUT: True,
+    CREATE_DESKTOP_SHORTCUT: True,
 }
 _shortcut_options_description = {
     CREATE_START_MENU_SHORTCUT: 'Create or update the Start Menu shortcut when the app starts',
@@ -164,6 +180,15 @@ basic_options = create_basic_options()
 def create_notification_options():
     default = {
         SYSTEM_NOTIFICATION_ENABLED: True,
+        BARK_NOTIFICATION_ENABLED: False,
+        BARK_SERVER_URL: 'https://api.day.app',
+        BARK_DEVICE_KEY: '',
+        BARK_GROUP: '',
+        BARK_ICON: '',
+        BARK_SOUND: '',
+        BARK_LEVEL: 'active',
+        BARK_URL: '',
+        BARK_ARCHIVE: 'App Default',
         DISCORD_NOTIFICATION_ENABLED: False,
         DISCORD_WEBHOOK: '',
         TELEGRAM_NOTIFICATION_ENABLED: False,
@@ -175,6 +200,9 @@ def create_notification_options():
         QQ_BOT_APP_ID: '',
         QQ_BOT_TOKEN: '',
         QQ_BOT_CHANNEL_ID: '',
+        PUSHPLUS_NOTIFICATION_ENABLED: False,
+        PUSHPLUS_TOKEN: '',
+        PUSHPLUS_TOPIC: '',
         SMTP_NOTIFICATION_ENABLED: False,
         SMTP_HOST: '',
         SMTP_PORT: 587,
@@ -183,13 +211,24 @@ def create_notification_options():
         SMTP_USE_TLS: True,
         SMTP_DEFAULT_SENDER: '',
         SMTP_DEFAULT_RECIPIENT: '',
-        # 桌面通知仍依赖客户端识别，置于列表末尾并保留不可靠标记。
+        # Desktop automation is intentionally last and marked unreliable.
         QQ_NOTIFICATION_ENABLED: False,
         QQ_NICKNAME: '',
         WECHAT_NOTIFICATION_ENABLED: False,
         WECHAT_NICKNAME: '',
     }
     config_type = {
+        BARK_NOTIFICATION_ENABLED: {
+            'sub_configs': {True: [BARK_SERVER_URL, BARK_DEVICE_KEY, BARK_GROUP,
+                                   BARK_ICON, BARK_SOUND, BARK_LEVEL, BARK_URL, BARK_ARCHIVE]}},
+        BARK_SERVER_URL: {'type': 'line_edit', 'minimum_width': 480, 'maximum_width': 640},
+        BARK_DEVICE_KEY: {'type': 'line_edit'},
+        BARK_GROUP: {'type': 'line_edit'},
+        BARK_ICON: {'type': 'line_edit', 'minimum_width': 480, 'maximum_width': 640},
+        BARK_SOUND: {'type': 'line_edit'},
+        BARK_LEVEL: {'type': 'drop_down', 'options': ['active', 'passive', 'timeSensitive', 'critical']},
+        BARK_URL: {'type': 'line_edit', 'minimum_width': 480, 'maximum_width': 640},
+        BARK_ARCHIVE: {'type': 'drop_down', 'options': ['App Default', 'Save', 'Do Not Save']},
         DISCORD_NOTIFICATION_ENABLED: {'sub_configs': {True: [DISCORD_WEBHOOK]}},
         DISCORD_WEBHOOK: {
             'type': 'line_edit', 'minimum_width': 480, 'maximum_width': 640},
@@ -200,6 +239,10 @@ def create_notification_options():
         WECOM_NOTIFICATION_ENABLED: {'sub_configs': {True: [WECOM_WEBHOOK]}},
         QQ_BOT_NOTIFICATION_ENABLED: {
             'sub_configs': {True: [QQ_BOT_APP_ID, QQ_BOT_TOKEN, QQ_BOT_CHANNEL_ID]}},
+        PUSHPLUS_NOTIFICATION_ENABLED: {
+            'sub_configs': {True: [PUSHPLUS_TOKEN, PUSHPLUS_TOPIC]}},
+        PUSHPLUS_TOKEN: {'type': 'line_edit'},
+        PUSHPLUS_TOPIC: {'type': 'line_edit'},
         TELEGRAM_BOT_TOKEN: {'type': 'line_edit'},
         TELEGRAM_CHAT_ID: {'type': 'line_edit'},
         WECOM_WEBHOOK: {'type': 'line_edit', 'minimum_width': 480, 'maximum_width': 640},
@@ -216,14 +259,27 @@ def create_notification_options():
         SMTP_DEFAULT_RECIPIENT: {'type': 'line_edit'},
     }
     descriptions = {
+        BARK_NOTIFICATION_ENABLED: 'Send notifications through the Bark iOS app',
+        BARK_SERVER_URL: 'Bark server URL; do not change unless needed',
+        BARK_DEVICE_KEY: 'Device key registered in the Bark app',
+        BARK_GROUP: 'Notification group; leave empty to send without a group',
+        BARK_ICON: 'Notification icon URL; leave empty to use the app default icon',
+        BARK_SOUND: 'Ringtone name; leave empty to use the app default',
+        BARK_LEVEL: (
+            'Normal: display immediately and wake the screen\n'
+            'Passive: notification list only\n'
+            'Time Sensitive: show during Focus\n'
+            'Critical: sound even in silent mode'),
+        BARK_URL: 'Link to open when the notification is tapped',
+        BARK_ARCHIVE: 'Whether to save notifications in Bark history',
         SYSTEM_NOTIFICATION_ENABLED: 'Show notifications using the Windows system tray',
         DISCORD_NOTIFICATION_ENABLED: 'Send notifications to a Discord webhook',
         DISCORD_WEBHOOK: 'Discord channel webhook URL',
         QQ_NOTIFICATION_ENABLED: (
-            '需要已打开的本地 QQ 客户端；发送时占用真实键鼠和前台，长任务或用户失焦期间可能延后'),
+            'Requires the local QQ client window to be open and running'),
         QQ_NICKNAME: 'Exact QQ contact nickname',
         WECHAT_NOTIFICATION_ENABLED: (
-            '需要已打开的本地微信客户端；发送时占用真实键鼠和前台，长任务或用户失焦期间可能延后'),
+            'Requires the local WeChat client window to be open and running'),
         WECHAT_NICKNAME: 'Exact WeChat contact nickname',
         TELEGRAM_NOTIFICATION_ENABLED: 'Send notifications through the Telegram Bot API',
         TELEGRAM_BOT_TOKEN: 'Telegram bot token from BotFather',
@@ -234,6 +290,9 @@ def create_notification_options():
         QQ_BOT_APP_ID: 'QQ Bot application ID',
         QQ_BOT_TOKEN: 'QQ Bot application token',
         QQ_BOT_CHANNEL_ID: 'QQ channel ID to receive notifications',
+        PUSHPLUS_NOTIFICATION_ENABLED: 'Send notifications through PushPlus (pushplus.plus)',
+        PUSHPLUS_TOKEN: 'User or message token from pushplus.plus',
+        PUSHPLUS_TOPIC: 'Optional group code; leave empty to send only to yourself',
         SMTP_NOTIFICATION_ENABLED: 'Send notifications through an SMTP email server',
         SMTP_HOST: 'SMTP server address (e.g. smtp.qq.com)',
         SMTP_PORT: 'SMTP server port (587 or 465)',
@@ -337,14 +396,6 @@ def register_basic_options(global_config, enable_blur=False):
     registered.default_config[ENABLE_MCP_SERVER] = False
     if registered.config_type is None:
         registered.config_type = {}
-    # 老配置保留未知键，必须定向移除自动开游戏专属设置，不能只删除默认值。
-    for key in ('Auto Start Game When App Starts', 'Launch with DX11'):
-        config.default.pop(key, None)
-        registered.default_config.pop(key, None)
-        registered.config_description.pop(key, None)
-        registered.config_type[key] = {'hidden': True}
-        if key in config:
-            config.pop(key)
     registered.config_type[ENABLE_MCP_SERVER] = options.config_type[ENABLE_MCP_SERVER]
     registered.config_description.setdefault(ENABLE_MCP_SERVER, options.config_description[ENABLE_MCP_SERVER])
     # Shortcut options are hidden when pyappify cannot create shortcuts.

@@ -4,11 +4,13 @@ import time
 import cv2
 import numpy as np
 
-from ok import Logger, TaskDisabledException
-from ok import find_color_rectangles, get_mask_in_color_range
-from ok.device.interaction_methods.foreground_input import ForegroundInputError, ForegroundInputInterrupted
+import win32api
+
+from ok import find_boxes_by_name, Logger, calculate_color_percentage, TaskDisabledException
+from ok import find_color_rectangles, get_mask_in_color_range, is_pure_black
 from src import text_white_color
 from src.Labels import Labels
+from src.char.Roccia import Roccia
 from src.task.BaseWWTask import BaseWWTask
 
 logger = Logger.get_logger(__name__)
@@ -48,7 +50,7 @@ class CombatCheck(BaseWWTask):
         self.combat_end_condition = None
         self.has_lavitator = False
         self.target_enemy_error_notified = False
-        self._cloud_health_lost_at = None
+        self._cloud_health_lost_at = 0
         self.cds = {
         }
         self.esc_count = 0
@@ -85,7 +87,7 @@ class CombatCheck(BaseWWTask):
         self.boss_lv_box = None
         self.boss_health = None
         self.boss_health_box = None
-        self._cloud_health_lost_at = None
+        self._cloud_health_lost_at = 0
         self.last_in_realm_not_combat = 0
         self.has_lavitator = False
         self.can_break = False
@@ -164,23 +166,19 @@ class CombatCheck(BaseWWTask):
                 self.log_info(self.tr('on_combat_check failed'))
                 return self.reset_to_false(reason='on_combat_check failed')
             if self.has_target():
-                self._cloud_health_lost_at = None
                 self.last_in_realm_not_combat = 0
                 return self.scene.set_in_combat()
-            browser = self.is_browser()
-            if browser:
-                has_health = self.check_health_bar()
-                if self.cloud_health_bar_grace(has_health):
-                    # 串流画面中的血条会短暂闪烁，先确认存活再检查结束条件，避免提前拾取。
-                    self.last_in_realm_not_combat = 0
-                    return self.scene.set_in_combat()
+            has_health = self.check_health_bar()
+            if self.is_browser() and self.cloud_health_bar_grace(has_health):
+                # 云游戏: 未锁定但敌人血条仍在(或刚消失不久)即视为战斗中,
+                # 且要先于结束条件判断, 避免技能特效/血条闪烁让声骸识别误判战斗结束
+                self.last_in_realm_not_combat = 0
+                return self.scene.set_in_combat()
             if self.combat_end_condition is not None and self.combat_end_condition():
                 return self.reset_to_false(reason='end condition reached')
-            if not browser:
-                has_health = self.check_health_bar()
             retarget_timeout = 30 if has_health else self.target_enemy_time_out
             if self.target_enemy(wait=True, time_out=retarget_timeout, check_health=has_health):
-                logger.debug('retarget enemy succeeded')
+                logger.debug(f'retarget enemy succeeded')
                 return self.scene.set_in_combat()
             if self.should_check_monthly_card() and self.handle_monthly_card():
                 return self.scene.set_in_combat()
@@ -213,12 +211,59 @@ class CombatCheck(BaseWWTask):
             return self.do_check_in_combat(target)
         except TaskDisabledException:
             raise
-        except (ForegroundInputError, ForegroundInputInterrupted):
-            raise
         except Exception as e:
-            logger.error('do_check_in_combat:', e)
+            logger.error(f'do_check_in_combat:', e)
         finally:
             self.in_sleep_check = False
+
+    def ensure_levitator(self):  # 目前未使用
+        if not self.config.get('Check Levitator', True):
+            return True
+        if levi := self.find_one('edge_levitator', threshold=0.6):
+            self.log_debug('edge levitator found {}'.format(levi))
+            return True
+        if self.has_char(Roccia):
+            if self.find_one('levitator_roccia', threshold=0.6):
+                return True
+        if self.is_open_world_auto_combat():
+            return False
+        start = time.time()
+        self.sleep(0.2)
+        if levi := self.find_one('edge_levitator', threshold=0.6):
+            self.log_debug('recheck edge levitator found {}'.format(levi))
+            return True
+        while time.time() - start < 1 and self.in_team()[0]:
+            self.send_key_down(self.key_config.get('Wheel Key'))
+            self.sleep(0.4)
+        if self.in_team()[0]:
+            self.log_info(self.tr('can not open wheel'))
+            self.send_key_up(self.key_config.get('Wheel Key'))
+            self.sleep(0.1)
+            return False
+        levitator = self.wait_feature('wheel_levitator', threshold=0.65, box=self.box_of_screen(0.27, 0.16, 0.68, 0.76))
+        self.sleep(0.1)
+        if not levitator:
+            self.send_key_up(self.key_config.get('Wheel Key'))
+            raise Exception('no levitator tool in the tab wheel!')
+        # With the ChildSession interaction the game runs in a separate session: move()
+        # already places that session's cursor, and the host cursor must stay untouched.
+        on_host = type(self.executor.interaction).__name__ != 'ChildSessionInteraction'
+        old = win32api.GetCursorPos() if on_host else None
+        self.move(levitator.x, levitator.y)
+        if on_host:
+            abs_pos = self.executor.interaction.capture.get_abs_cords(levitator.x, levitator.y)
+            win32api.SetCursorPos(abs_pos)
+        self.sleep(0.1)
+        self.send_key_up(self.key_config.get('Wheel Key'))
+        self.sleep(0.2)
+        if on_host:
+            win32api.SetCursorPos(old)
+        if not self.wait_feature('edge_levitator', threshold=0.6, time_out=1):
+            if self.has_char(Roccia):
+                if self.find_one('levitator_roccia', threshold=0.6):
+                    return True
+        self.log_debug(f'ensuring leviator succees {levitator}')
+        return self.target_enemy()
 
     def log_time(self, start, name):
         logger.debug(f'check cost {name} {time.time() - start}')
@@ -270,7 +315,7 @@ class CombatCheck(BaseWWTask):
                                                threshold=threshold)
             if best and self.esc_count == 0:
                 if double_check:
-                    logger.error('try fix bear echo')
+                    logger.error(f'try fix bear echo')
                     self.send_key('esc', after_sleep=2)
                     self.send_key('esc', after_sleep=1.5)
                     self.esc_count = 1
@@ -281,25 +326,22 @@ class CombatCheck(BaseWWTask):
         return best and best.name == has_name
 
     def cloud_health_bar_grace(self, has_health, grace=CLOUD_HEALTH_LOST_GRACE):
-        """云游戏血条可见或在短暂消失的宽限期内时，继续视为战斗中。"""
+        """云游戏: 血条可见, 或消失未超过 grace 秒(低血量/特效/压缩导致的闪烁), 返回 True。"""
+        now = time.time()
         if has_health:
-            self._cloud_health_lost_at = None
+            self._cloud_health_lost_at = 0
             return True
-        now = self.business_time()
-        if self._cloud_health_lost_at is None:
+        if not self._cloud_health_lost_at:
             self._cloud_health_lost_at = now
         return now - self._cloud_health_lost_at < grace
 
     def cloud_lock_icon_gold_ratio(self):
         """云游戏: 定位锁定图标, 返回其中金色像素占比; 找不到图标返回 None。"""
-        frame = self.frame
-        if frame is None:
-            return None
         icon = self.find_best_match_in_box(self.box_of_screen(*CLOUD_LOCK_SEARCH_BOX), list(self.get_target_names()),
                                            threshold=0.6)
-        if not icon:
+        if not icon or self.frame is None:
             return None
-        crop = frame[icon.y:icon.y + icon.height, icon.x:icon.x + icon.width]
+        crop = self.frame[icon.y:icon.y + icon.height, icon.x:icon.x + icon.width]
         if crop.size == 0:
             return None
         gold = cv2.inRange(cv2.cvtColor(crop, cv2.COLOR_BGR2HSV), (15, 90, 150), (35, 255, 255))
@@ -325,9 +367,9 @@ class CombatCheck(BaseWWTask):
             else:
                 timeout = self.target_enemy_time_out if time_out is None else time_out
                 logger.info(f'target lost try retarget {timeout}')
-                start = self.business_time()
+                start = time.time()
                 health_lost_start = None
-                while self.business_time() - start < timeout:
+                while time.time() - start < timeout:
                     self.middle_click(interval=CLOUD_RETARGET_INTERVAL if self.is_browser() else 0.2)
                     if self.target_visible():
                         return True
@@ -335,8 +377,8 @@ class CombatCheck(BaseWWTask):
                     if check_health:
                         if not self.check_health_bar():
                             if health_lost_start is None:
-                                health_lost_start = self.business_time()
-                            elif self.business_time() - health_lost_start > 1.2:
+                                health_lost_start = time.time()
+                            elif time.time() - health_lost_start > 1.2:
                                 logger.info('health bar disappeared during retarget')
                                 return False
                         else:
@@ -390,7 +432,7 @@ class CombatCheck(BaseWWTask):
                 mask, area = get_mask_in_color_range(cropped,
                                                      boss_red_text_color)
                 if area / mask.shape[0] * mask.shape[1] < 0.05:
-                    logger.error('keep_boss_text_white cant find text with the correct color')
+                    logger.error(f'keep_boss_text_white cant find text with the correct color')
                     return None, 0
         return cropped, mask
 

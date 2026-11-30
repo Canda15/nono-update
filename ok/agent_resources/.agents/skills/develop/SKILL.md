@@ -29,7 +29,7 @@ Use the project's venv and existing development launcher. Without a custom launc
 
 Read the configured artifact directory's `connection.json` (normally `logs/mcp/connection.json`) for URL, bearer token, and PID. Check that PID and listener are live; the file can outlast its server. Connect with the supplied URL and `Authorization: Bearer <token>` header. Keep tokens out of normal output. Use a native MCP connection when available, or the installed official SDK and a local client script when it is not.
 
-The tools are `list_tasks()`, `reload_tasks(task_ids=None)`, `run_task(file_path)`, `get_run_status(run_id)`, `stop_task(run_id)`, and `screenshot()`. Reloads return run IDs tracked by the same status and stop tools. Pass an absolute path to `run_task`; keep task logic in files. Read logs and edit files locally rather than adding inline-code, file-editing, or log-reading tools.
+The tools are `list_tasks()`, `reload_tasks(task_ids=None)`, `run_task(file_path)`, `run_code(source)`, `get_run_status(run_id)`, `stop_task(run_id)`, and `screenshot()`. Reloads and code runs return run IDs tracked by the same status and stop tools. Pass an absolute path to `run_task`; keep task logic in files. `run_code` runs a probing snippet with `self` bound to a fresh task (for example `self.click(123, 456)` or `self.send_key('esc')`); it skips reset and verification, a trailing expression's repr becomes the result, and `get_task(task_id)` returns a registered task. Use it only to probe input, coordinates, or detection, never as evidence that a task works. Read logs and edit files locally rather than adding file-editing or log-reading tools.
 
 ## Define recovery and success before iterating
 
@@ -45,7 +45,7 @@ Prefer visual geometry, color classification, and template matching for regular 
 
 ## Run, observe, modify
 
-1. 在真实目标上验证截图和每项必要输入。本应用默认 nono 前台系统键鼠，每次新输入核对真实目标，失焦释放并等待，返回后刷新新帧；不抢回前台、不重放中断手势。用户明确选择 post_message_test 时使用独立后台消息后端，仅外部开始／恢复请求激活一次，运行中零补发，最小化等待新帧。所有入口只连接已手动打开的游戏。输入失败、权限拒绝或坐标异常时，先阅读[Windows 输入验证](references/windows-input.md)，不得私建控制器或自动切换模式兜底。
+1. Establish working capture and each required input action on the real target. Prioritize PostMessage for background interaction and verify actual effects; a successful API call does not establish that the target reacted. For Windows access-denied errors, ineffective gestures, or a foreground fallback, read [Windows input validation](references/windows-input.md) before changing input modes.
 2. Put milestone logs, screenshots, bounded waits, and assertions in task code. MCP provides `self.artifact_directory` for per-attempt results; normal task screenshots use the configured screenshot folder. Save evidence around failures before resetting.
 3. Submit the task path with `run_task`. Poll `get_run_status` until `succeeded`, `failed`, or `cancelled`. Inspect local `run.log`, `status.json`, task output, and screenshots. Background-thread logs may be in the application's normal log files.
 4. Use `screenshot()` for additional observations. It captures fresh frames when idle; while a task runs it saves the latest cached frame. Inspect `captured_at` and `cached`. Before the first captured frame there may be no image. Capture again through task code when fresh evidence is needed; normal task screenshots can finish writing asynchronously.

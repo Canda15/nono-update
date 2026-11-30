@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 
 from ok.util.handler import Handler, ExitEvent
 from ok.util.logger import Logger
-from ok.util.file import get_path_relative_to_exe, get_user_data_path
+from ok.util.file import get_path_relative_to_exe
 from ok.core.ui_config import resolve_gui_icon, resolve_ui_config, resolve_window_size
 os.environ["PYTHONIOENCODING"] = "utf-8"
 
@@ -35,10 +35,11 @@ if TYPE_CHECKING:
         BaseInteraction,
         BrowserInteraction,
         DoNothingInteraction,
-        NonoInteraction as NonoInteraction,
-        PynputInteraction as PynputInteraction,
+        ForegroundPostMessageInteraction,
+        GenshinInteraction,
+        PostMessageInteraction,
+        PyDirectInteraction,
     )
-    from ok.device.interaction_methods.post_message_test import PostMessageTestInteraction as PostMessageTestInteraction
     from ok.feature.Box import (
         Box,
         average_width,
@@ -115,13 +116,10 @@ _LAZY_IMPORTS = {
     'DoNothingInteraction': ('ok.device.interaction', 'DoNothingInteraction'),
     'BaseInteraction': ('ok.device.interaction', 'BaseInteraction'),
     'BrowserInteraction': ('ok.device.interaction', 'BrowserInteraction'),
-    'NonoInteraction': ('ok.device.interaction', 'NonoInteraction'),
-    'PynputInteraction': ('ok.device.interaction', 'PynputInteraction'),
-    'PostMessageTestInteraction': ('ok.device.interaction_methods.post_message_test', 'PostMessageTestInteraction'),
-    'ForegroundInputInterrupted': ('ok.device.interaction_methods.foreground_input', 'ForegroundInputInterrupted'),
-    'ForegroundInputError': ('ok.device.interaction_methods.foreground_input', 'ForegroundInputError'),
-    'ForegroundTarget': ('ok.device.interaction_methods.foreground_input', 'ForegroundTarget'),
-    'get_shared_foreground_input': ('ok.device.interaction_methods.foreground_input', 'get_shared_foreground_input'),
+    'PostMessageInteraction': ('ok.device.interaction', 'PostMessageInteraction'),
+    'GenshinInteraction': ('ok.device.interaction', 'GenshinInteraction'),
+    'ForegroundPostMessageInteraction': ('ok.device.interaction', 'ForegroundPostMessageInteraction'),
+    'PyDirectInteraction': ('ok.device.interaction', 'PyDirectInteraction'),
     'ImageCaptureMethod': ('ok.device.capture', 'ImageCaptureMethod'),
     'BaseCaptureMethod': ('ok.device.capture', 'BaseCaptureMethod'),
     'BrowserCaptureMethod': ('ok.device.capture', 'BrowserCaptureMethod'),
@@ -700,6 +698,7 @@ class OK:
         register_basic = _resolve('register_basic_options')
         register_notifications = _resolve('register_notification_options')
         parse_arguments = _resolve('parse_arguments_to_map')
+        default_start_method = _resolve('WINDOWS_START_METHOD_START')
         wgc_available = _resolve('windows_graphics_available')
 
         self.args = parse_arguments()
@@ -715,14 +714,14 @@ class OK:
         if pyappify.app_profile:
             config['profile'] = pyappify.app_profile
         og.config = config
-        config['config_folder'] = config.get('config_folder') or get_user_data_path('configs')
+        config["config_folder"] = config.get("config_folder") or 'configs'
         Config.config_folder = config["config_folder"]
         config['debug'] = config.get("debug", False)
         self.debug = config['debug']
         config_logger_fn(self.config)
         from ok.core.plugin_staging import apply_pending_plugin_changes
         self.plugin_change_results = apply_pending_plugin_changes()
-        logger.info(f'框架已初始化，进程：{os.getpid()}，配置字段数：{len(config)}')
+        logger.info(f"ok-script init {config.get('version')}, {sys.argv}, pid={os.getpid()} config: {config}")
         if self.debug:
             logger.debug(f"environment contains {len(os.environ)} entries")
         # pyappify logs printf-style (log.info("%s", value)), which ok's Logger does not accept.
@@ -740,10 +739,8 @@ class OK:
         self.global_config = global_config_class(config.get('global_configs'))
         windows_config = config.get('windows')
         if windows_config:
-            # 旧配置也只能连接现有游戏，不能通过启动参数恢复自动开游戏。
-            windows_config['start_exe'] = False
-            windows_config.pop('start_method', None)
-            windows_config.pop('launch_arguments', None)
+            windows_config.setdefault('start_exe', True)
+            windows_config.setdefault('start_method', default_start_method)
             capture_methods = windows_config.get('capture_method', [])
             available_methods = []
             for method in capture_methods:
@@ -906,6 +903,7 @@ class OK:
             self._runtime_started = True
 
         from ok.core.events import communicate
+        from ok.util.GlobalConfig import basic_options
 
         task_arg = self.args.get('task', 0)
         app = self.headless_app if self.should_init_task_manager_headless() else self.app
@@ -916,11 +914,14 @@ class OK:
                 # -t 传任务名/类名：解析为当前 onetime_tasks 中的任务实例再启动
                 start_task = self.get_onetime_task(task_arg)
                 logger.info(f'start runtime with task name {task_arg}')
-                app.start_controller.start(start_task, exit_after=self.args.get('exit', False), source='命令行任务')
+                app.start_controller.start(start_task, exit_after=self.args.get('exit', False))
                 return True
             task_number = task_arg
             logger.info(f'start runtime with task param {task_number - 1} {self.args.get("exit", False)}')
-            app.start_controller.start(task_number - 1, exit_after=self.args.get('exit', False), source='命令行任务')
+            app.start_controller.start(task_number - 1, exit_after=self.args.get('exit', False))
+        elif self.global_config.get_config(basic_options).get('Auto Start Game When App Starts'):
+            logger.info('start runtime with Auto Start Game When App Starts')
+            app.start_controller.start()
         else:
             self.device_manager.refresh()
         return True
@@ -1202,11 +1203,6 @@ class OK:
 
     def quit(self):
         logger.info('quit app')
-        from ok.device.interaction_methods.foreground_input import stop_shared_foreground_input
-        try:
-            stop_shared_foreground_input()
-        except Exception as error:
-            logger.error(f'关闭时输入清理失败：{error}')
         if getattr(self, '_mcp_server', None) is not None:
             self._mcp_server.stop()
         self.exit_event.set()
