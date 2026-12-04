@@ -9,7 +9,7 @@ from src.game_launcher import get_game_launch_arguments
 from src.task.process_feature import process_feature
 from src.task.task_icons import task_icon
 
-version = "v3.8.18-xmod"
+version = "v3.8.20-xmod"
 
 
 def _find_most_recently_run_pc_exe():

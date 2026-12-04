@@ -173,7 +173,7 @@ def run_job(job, log, progress=None, relaunch_after_network_error=True):
 
     progress(STEP_RESTART, STATUS_ACTIVE, "Starting the app")
     process = relaunch(job, version_environment(job), log)
-    refresh_shortcuts(job, log)
+    # NoNo 便携包更新后也不自动创建或改写用户的快捷方式。
     progress(STEP_RESTART, STATUS_DONE if process else STATUS_SKIPPED)
     log.info("Updated to %s.", version)
     return True

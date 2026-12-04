@@ -34,7 +34,7 @@ from .launcher import (
     show_pyappify,
 )
 from .self_upgrade import upgrade
-from .shortcut import create_shortcut, refresh_shortcuts
+# NoNo 便携包不提供自动快捷方式入口，ok-script 会隐藏相应设置并跳过创建。
 from .updates import PIP_INDEX_URLS, get_pip_index_config, set_pip_index_url
 from .updates import get_version_list, get_versions, is_local_checkout, update_to_version
 from .updater_ui import can_show_window as can_show_updater, open_updater
