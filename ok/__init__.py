@@ -12,7 +12,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING
 
 from ok.util.handler import Handler, ExitEvent
-from ok.util.logger import Logger
+from ok.util.logger import CommunicateHandler, Logger  # noqa: F401 (CommunicateHandler: old import path)
 from ok.util.file import get_path_relative_to_exe
 from ok.core.ui_config import resolve_gui_icon, resolve_ui_config, resolve_window_size
 os.environ["PYTHONIOENCODING"] = "utf-8"
@@ -194,17 +194,6 @@ def _resolve(name):
 logger = Logger.get_logger("ok")
 
 
-class CommunicateHandler(logging.Handler):
-    def __init__(self):
-        super().__init__()
-        from ok.core.events import communicate
-        self.communicate = communicate
-
-    def emit(self, record):
-        log_message = self.format(record)
-        self.communicate.log.emit(record.levelno, log_message)
-
-
 _OK_CONFIG_DEFAULTS = {
     'window_x': -1,
     'window_y': -1,
@@ -277,6 +266,10 @@ class _OverlayController:
 
     def _get_or_create_overlay_locked(self):
         if self.exit_event.is_set():
+            return None, False
+        from ok.util.os_support import IS_WINDOWS
+        if not IS_WINDOWS:
+            # The overlay is a Win32 GDI window.
             return None, False
         overlay = self.overlay_window
         if overlay is not None and not overlay.closed:
@@ -388,6 +381,7 @@ class App(_OverlayConfigMixin):
         og.handler = Handler(exit_event, 'global')
         self.config = config
         self.auth_config = None
+        self.task_executor = task_executor
         self.global_config = task_executor.global_config if task_executor else None
         from ok.ui.qt.util.app import init_app_config
         self.app, self.locale = init_app_config()
@@ -591,6 +585,8 @@ class App(_OverlayConfigMixin):
         self.timer.timeout.connect(lambda: None)
 
         exit_code = self.app.exec()
+        if not exit_code and self.task_executor is not None:
+            exit_code = self.task_executor.task_exit_code
         # QApplication has stopped, but a forgotten non-daemon worker can
         # still keep the packaged process alive indefinitely. Normal cleanup
         # gets a grace period; the daemon watchdog disappears by itself when
@@ -705,6 +701,40 @@ class Response:
 ## OK.py
 
 
+def _filter_windows_capture_methods(windows_config, wgc_available):
+    """Remove unavailable WGC methods from ``windows_config`` and log any fallback."""
+    capture_methods = windows_config.get('capture_method', [])
+    if isinstance(capture_methods, str):
+        capture_methods = [capture_methods]
+    available_methods = []
+    removed_methods = []
+    wgc_ok = None
+    for method in capture_methods:
+        if method in ('WGC', 'WGC_HDR'):
+            if wgc_ok is None:
+                wgc_ok = bool(wgc_available())
+            if wgc_ok:
+                available_methods.append(method)
+            else:
+                removed_methods.append(method)
+        else:
+            available_methods.append(method)
+    if removed_methods:
+        windows_config['capture_method'] = available_methods
+        fallback = available_methods[0] if available_methods else None
+        if fallback:
+            logger.warning(
+                f"Removed unavailable capture method(s) {removed_methods} "
+                f"(WGC unavailable on this system); falling back to {fallback}."
+            )
+        else:
+            logger.warning(
+                f"Removed unavailable capture method(s) {removed_methods} "
+                f"(WGC unavailable on this system); no fallback capture method configured."
+            )
+    return available_methods
+
+
 class OK:
     executor = None
     adb = None
@@ -774,30 +804,26 @@ class OK:
         if windows_config:
             windows_config.setdefault('start_exe', True)
             windows_config.setdefault('start_method', default_start_method)
-            capture_methods = windows_config.get('capture_method', [])
-            available_methods = []
-            for method in capture_methods:
-                if method in ('WGC', 'WGC_HDR'):
-                    if wgc_available():
-                        available_methods.append(method)
-                else:
-                    available_methods.append(method)
+            _filter_windows_capture_methods(windows_config, wgc_available)
 
-        register_basic(self.global_config, enable_blur=callable(config.get('blur_area')))
+        register_basic(self.global_config, enable_blur=callable(config.get('blur_area')),
+                       resize_to=(config.get('supported_resolution') or {}).get('resize_to'))
         register_launcher(self.global_config, pyappify)
         register_notifications(self.global_config)
         og.global_config = self.global_config
         og.set_use_dml()
-        try:
-            import ctypes
-            # Set DPI Awareness (Windows 10 and 8)
-            errorCode = ctypes.windll.shcore.SetProcessDpiAwareness(2)
-            logger.info(f'SetProcessDpiAwareness {errorCode}')
-            if self.debug:
-                import win32api
-                win32api.SetConsoleCtrlHandler(self.console_handler, True)
-        except Exception as e:
-            logger.error(f'SetProcessDpiAwareness error', e)
+        from ok.util.os_support import IS_WINDOWS
+        if IS_WINDOWS:
+            try:
+                import ctypes
+                # Set DPI Awareness (Windows 10 and 8)
+                errorCode = ctypes.windll.shcore.SetProcessDpiAwareness(2)
+                logger.info(f'SetProcessDpiAwareness {errorCode}')
+                if self.debug:
+                    import win32api
+                    win32api.SetConsoleCtrlHandler(self.console_handler, True)
+            except Exception as e:
+                logger.error(f'SetProcessDpiAwareness error', e)
         self.config = config
         try:
             self.do_init()
@@ -845,8 +871,7 @@ class OK:
                 create_app_shortcut(self.global_config.get_config(basic_options))
             if not use_gui and has_task:
                 self.run_task(task_arg, exit_after=self.args.get('exit', False))
-                return
-            if use_gui:
+            elif use_gui:
                 if not self.init_error:
                     self.app.show_main_window()
                 logger.debug('start app.exec()')
@@ -864,6 +889,8 @@ class OK:
                     logger.info("Keyboard interrupt received, exiting script.")
                 finally:
                     logger.info("Script has terminated.")
+            if not use_gui and self.task_executor.task_exit_code:
+                raise SystemExit(self.task_executor.task_exit_code)
         except SystemExit:
             self.quit()
             raise
@@ -979,7 +1006,7 @@ class OK:
         if not started:
             raise RuntimeError(f'Start task failed: {task.name}')
         self.wait_task(task)
-        return True
+        return self.task_executor.task_exit_code == 0
 
     def run_trigger_task(self, task):
         logger.info(f'run trigger task without ui: {task.name}')

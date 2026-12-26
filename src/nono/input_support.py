@@ -68,6 +68,8 @@ def connect_running_game(original):
             manager.interaction.prepare_start()
         ready = controller._wait_until_device_ready(refresh_first=False)
         if ready:
+            # 本机只连接已有窗口，连接成功后仍由框架应用用户指定的窗口尺寸。
+            controller.resize_to_requested_size()
             communicate.starting_emulator.emit(True, None, 0)
         return ready
     return start_device

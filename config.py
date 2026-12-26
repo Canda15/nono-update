@@ -7,9 +7,10 @@ from ok.util.GlobalConfig import create_basic_options
 from src.nono.input_support import configure_inputs
 from src.game_launcher import get_game_launch_arguments
 from src.task.process_feature import process_feature
+from src.task.redeem_codes import codes_active
 from src.task.task_icons import task_icon
 
-version = "v3.8.20-xmod"
+version = "v4.0.1-xmod"
 
 
 def _find_most_recently_run_pc_exe():
@@ -157,6 +158,25 @@ monthly_card_config_option = ConfigOption('Monthly Card Config', {
     'Monthly Card Time': 'Your computer\'s local time when the monthly card will popup, hour in (1-24)'
 })
 
+cloud_config_option = ConfigOption('Cloud Game', {
+    'Enable Cloud Game': True,
+    'Compat Mode': False,
+    'Screen Resolution': '1920x1080',
+    'Hide System Cursor': True,
+    'Middle Click Without Moving': True,
+}, config_type={
+    'Screen Resolution': {
+        'type': 'drop_down',
+        'options': ['1920x1080', '1600x900', '1280x720'],
+    },
+}, config_description={
+    'Enable Cloud Game': 'Turn off to remove the browser from the device list. Restart OK-WW to apply.',
+    'Compat Mode': 'Limit cloud ESC presses to 5 per 10 seconds and 3 per 15 seconds while returning to the main screen.',
+    'Screen Resolution': 'Browser viewport size. Restart OK-WW to apply.',
+    'Hide System Cursor': 'Hide the pointer over the cloud game until you switch devices or disable this option.',
+    'Middle Click Without Moving': 'Keep the pointer in place when centering the camera in cloud games.',
+})
+
 config = {
     'debug': False,  # Optional, default: False
     'custom_tasks': True,
@@ -180,7 +200,7 @@ config = {
     'config_folder': str(Path(os.environ.get('NONO_USER_DATA_ROOT', '.')) / 'configs'),
     'blur_area': blur_area,
     'gui_icon': 'icons/icon.png',
-    'global_configs': [basic_config_option, key_config_option, char_config_option, monthly_card_config_option],
+    'global_configs': [basic_config_option, key_config_option, char_config_option, monthly_card_config_option, cloud_config_option],
     'ocr': {
         'lib': 'onnxocr',
         'auto_simplify': True,
@@ -235,7 +255,9 @@ config = {
     'browser': {
         'url': 'https://mc.kurogames.com/cloud/#/',
         'resolution': (1920, 1080),
-        'channels': ['msedge', 'chrome', 'chromium'],
+        # Chrome first: Edge ships with every Windows install, so listing it first would never pick
+        # the Chrome a user installed on purpose. Edge stays as the fallback.
+        'channels': ['chrome', 'msedge', 'chromium'],
         'capture': 'webrtc',
         # Keep SDR video in the compositor; direct video overlays clip WGC colors on HDR displays.
         'args': ['--webrtc-ip-handling-policy=default', '--force-color-profile=srgb',
@@ -288,8 +310,8 @@ config = {
     'version': version,
     'onetime_tasks': [  # tasks to execute
         ["src.task.DailyTask", "DailyTask"],
-        ["src.task.GalGameTask", "GalGameTask"],
-        ["src.task.RahaiBlocksTask", "RahaiBlocksTask"],
+        # Listed only until the hard-coded codes expire.
+        *([["src.task.RedeemCodeTask", "RedeemCodeTask"]] if codes_active() else []),
         ["src.task.FarmEchoTask", "FarmEchoTask"],
         ["src.task.NightmareNestTask", "NightmareNestTask"],
         ["src.task.TacetTask", "TacetTask"],
@@ -302,7 +324,7 @@ config = {
         ["src.task.EnhanceEchoTask", "EnhanceEchoTask"],
         ["src.task.ChangeEchoTask", "ChangeEchoTask"],
         ["src.task.GardenTask", "GardenTask"],
-        ["src.task.RedeemCodeTask", "RedeemCodeTask"],
+        ["src.task.ManualRedeemCodeTask", "ManualRedeemCodeTask"],
         # ["src.task.DiagnosisTask", "DiagnosisTask"],
     ], 'trigger_tasks': [
         ["src.task.AutoCombatTask", "AutoCombatTask"],
